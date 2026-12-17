@@ -6,11 +6,11 @@ description: Provides contextual help about NobleCloak MCP tools and connection 
 ## NobleCloak Connection Management
 
 ### The Gateway
-NobleCloak connects Claude to a single **COO MCP gateway** that surfaces all entitled tools. Tool names are prefixed to make the domain obvious:
+NobleCloak connects Claude to a single **COO MCP gateway** that surfaces all entitled tools. Tool names are `<prefix>_<tool>`, so the prefix says where a tool comes from:
 
-- `core_*` — platform admin (users, orgs, profiles, invitations)
-- `commerce_*` — subscriptions, billing, entitlements, catalog
-- `int_*` — connected third-party services (Gmail, Calendar, GitHub, …)
+- `account_*` — your NobleCloak account and organization (profile, organizations, members, invitations)
+- `gmail_*`, `gcal_*`, `github_*`, … — built-in integrations
+- one prefix per MCP server your organization connected (for example `githubmcp_*`); the gateway lists your prefixes when the session connects
 
 ### Getting Connected
 If MCP tools are not available, guide the user:
@@ -40,6 +40,5 @@ The plugin holds TWO independently minted tokens from the same authorization ser
 Both go through the same consent-page org choice, so they normally bind the same org — but they CAN drift (e.g. a different org picked on the two consent pages): local audits would then run against org A while gateway calls resolve org B's catalog. `/noblecloak-status` can only see the hooks token, so it labels the org accordingly. If the catalog probe succeeds but live MCP calls still fail with "not found in catalog", suspect the seam: reconnect the MCP server from `/mcp` to re-mint its token.
 
 ### Available Tool Domains
-- **Core**: Users, organizations, profiles, invitations, settings.
-- **Commerce**: Subscriptions, billing, entitlements, catalog, metering.
-- **Integrations**: Gmail (messages, drafts, send), Google Calendar (events), GitHub (repos, PRs, reviews).
+- **NobleCloak Account** (`account_*`): profile, organizations, members, invitations. A call that needs approval runs when you make the same request again after it is approved (within 24 hours).
+- **Integrations**: Gmail (messages, drafts, send), Google Calendar (events), GitHub (repos, PRs, reviews), plus any MCP server your organization connected.
