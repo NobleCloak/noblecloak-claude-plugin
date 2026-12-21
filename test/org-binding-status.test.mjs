@@ -118,7 +118,7 @@ test('probeCatalog counts tools from a plain-JSON tools/list result', async () =
       JSON.stringify({
         jsonrpc: '2.0',
         id: 'catalog-probe',
-        result: { tools: [{ name: 'noblecloak.search' }, { name: 'noblecloak.read' }] },
+        result: { tools: [{ name: 'account_my_organizations' }, { name: 'gmail_list_messages' }] },
       })
     );
   });
@@ -126,7 +126,7 @@ test('probeCatalog counts tools from a plain-JSON tools/list result', async () =
     const result = await probeCatalog('tok', withMcpFile(url));
     assert.equal(result.ok, true);
     assert.equal(result.count, 2);
-    assert.deepEqual(result.names, ['noblecloak.search', 'noblecloak.read']);
+    assert.deepEqual(result.names, ['account_my_organizations', 'gmail_list_messages']);
   } finally {
     server.close();
   }
@@ -139,7 +139,7 @@ test('probeCatalog parses an SSE-framed tools/list result', async () => {
       `event: message\ndata: ${JSON.stringify({
         jsonrpc: '2.0',
         id: 'catalog-probe',
-        result: { tools: [{ name: 'noblecloak.act' }] },
+        result: { tools: [{ name: 'github_list_repos' }] },
       })}\n\n`
     );
   });
