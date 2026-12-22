@@ -9,8 +9,8 @@
  * script only keeps `auth.json` fresh for the governance hooks
  * (`/v1/coo/local/resolve` + `/v1/coo/local/events`).
  *
- * Auth endpoints are discovered per RFC 8414 from NOBLECLOAK_ISSUER (the per-env
- * API host — Core is the OAuth 2.1 AS). The refresh shares one cumulative
+ * Auth endpoints are discovered per RFC 8414 from NOBLECLOAK_ISSUER (Core's
+ * issuer: auth.noblecloak.com in production, the API host on beta). The refresh shares one cumulative
  * deadline (SCRIPT_BUDGET_MS) so the worst-case path (lock wait + discovery +
  * token POST) stays under the hooks.json SessionStart timeout (15s).
  */

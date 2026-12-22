@@ -87,7 +87,9 @@ made against, and `client.json` the registration endpoint its OAuth client was
 registered at. The hooks and scripts ignore a sign-in whose issuer is not the
 one configured now (`/noblecloak-status` says so), and `/noblecloak-login`
 registers a new client when the saved one came from another authorization
-server. Files written by plugin 0.1.x record neither, and 0.1.x signed in to the
+server. A sign-in saved under `https://api.noblecloak.com`, the production default before
+0.2.9, still counts as the production issuer `https://auth.noblecloak.com` and is read as it
+(the file is rewritten at the next refresh or login). Files written by plugin 0.1.x record neither, and 0.1.x signed in to the
 beta deployment by default, so after upgrading to 0.2.0 run `/noblecloak-login`
 once.
 

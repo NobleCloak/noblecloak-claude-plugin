@@ -46,11 +46,15 @@ export const PLUGIN_ROOT = dirname(dirname(__dirname));
 //
 // All env knobs, in one place:
 //
-//   NOBLECLOAK_ISSUER          OAuth issuer / API host. Discovery doc lives at
-//                            {issuer}/.well-known/oauth-authorization-server.
-//                            Default: the production API host,
-//                            https://api.noblecloak.com (Core is the OAuth 2.1
-//                            AS, packaged inside the core API).
+//   NOBLECLOAK_ISSUER          OAuth issuer. Discovery doc lives at
+//                            {issuer}/.well-known/oauth-authorization-server,
+//                            and its `issuer` must equal this value (RFC 8414
+//                            §3.3). Default: Core's production issuer,
+//                            https://auth.noblecloak.com (Core is the OAuth 2.1
+//                            AS, packaged inside the core API). Setting it to
+//                            https://api.noblecloak.com fails discovery: that
+//                            host serves the same document, which names
+//                            https://auth.noblecloak.com as its issuer.
 //   NOBLECLOAK_COO_URL         COO API base for governance resolve. The resolve
 //                            endpoint is {base}/v1/coo/local/resolve. Default:
 //                            the same production API host, where the COO API
@@ -73,7 +77,14 @@ export const PLUGIN_ROOT = dirname(dirname(__dirname));
 //   NOBLECLOAK_SDK_HOOK_ACTIVE Ignored since 0.2.6. Versions up to 0.2.5 skipped
 //                            the hooks when it was set (noblecloak-claude-plugin#12).
 
-export const DEFAULT_ISSUER = 'https://api.noblecloak.com';
+export const DEFAULT_ISSUER = 'https://auth.noblecloak.com';
+/**
+ * Issuers that earlier plugin versions saved into auth.json, mapped to the
+ * issuer they stand for today. Production only: before 0.2.9 the default issuer
+ * was the API host, whose discovery document already named
+ * https://auth.noblecloak.com. Not a general host rewrite.
+ */
+export const LEGACY_ISSUER_ALIASES = new Map([['https://api.noblecloak.com', 'https://auth.noblecloak.com']]);
 export const DEFAULT_COO_URL = 'https://api.noblecloak.com';
 export const DEFAULT_RESOLVE_TIMEOUT_MS = 1500;
 export const RESOLVE_PATH = '/v1/coo/local/resolve';
@@ -417,10 +428,19 @@ export function readAuthFile(env = process.env) {
  * True when a saved sign-in was made against the issuer configured now:
  * `auth.issuer` (written by /noblecloak-login) equals `issuerBaseUrl(env)`.
  * A file with no `issuer` (written by plugin 0.1.x, whose default was the beta
- * deployment) counts as another deployment.
+ * deployment) counts as another deployment. A legacy production issuer
+ * (LEGACY_ISSUER_ALIASES) counts as the issuer it stands for.
  */
 export function authStateMatchesIssuer(auth, env = process.env) {
-  return typeof auth?.issuer === 'string' && stripTrailingSlash(auth.issuer) === issuerBaseUrl(env);
+  if (typeof auth?.issuer !== 'string') return false;
+  const configured = issuerBaseUrl(env);
+  return stripTrailingSlash(auth.issuer) === configured || canonicalSavedIssuer(auth.issuer) === configured;
+}
+
+/** A saved `auth.issuer` with the trailing slash dropped and a legacy production value mapped to today's (LEGACY_ISSUER_ALIASES). */
+function canonicalSavedIssuer(issuer) {
+  const bare = stripTrailingSlash(issuer);
+  return LEGACY_ISSUER_ALIASES.get(bare) ?? bare;
 }
 
 /**
@@ -430,7 +450,16 @@ export function authStateMatchesIssuer(auth, env = process.env) {
  */
 export function loadAuthState(env = process.env) {
   const auth = readAuthFile(env);
-  return auth && authStateMatchesIssuer(auth, env) ? auth : null;
+  if (!auth || !authStateMatchesIssuer(auth, env)) return null;
+  const canonical = canonicalSavedIssuer(auth.issuer);
+  // Only when the alias is what made it match: under NOBLECLOAK_ISSUER=<the legacy value> the saved value is already exact.
+  if (canonical === auth.issuer || canonical !== issuerBaseUrl(env)) return auth;
+  // A legacy issuer spelling (a sign-in saved before the default moved) is
+  // returned as the current one. This read never writes auth.json (it runs
+  // without the auth lock, so a write could overwrite a concurrently rotated
+  // refresh token); the next locked save (refresh, login) persists it, since
+  // refresh spreads the returned state.
+  return { ...auth, issuer: canonical };
 }
 
 /**
@@ -803,11 +832,11 @@ function parseProbeBody(text) {
 }
 
 
-// ── OAuth discovery + refresh (D4 — ISSUER-IS-API-HOST re-point) ──────────
+// ── OAuth discovery + refresh (D4) ──────────
 //
-// The issuer the plugin is configured with is the API host. Core is the OAuth
-// 2.1 AS packaged under that host; endpoints are discovered via RFC 8414 (the
-// discovery document may name a different host for them):
+// The issuer the plugin is configured with is Core's issuer, and the discovery
+// document must name that same issuer (RFC 8414 §3.3); endpoints are discovered
+// via RFC 8414 (the document may name a different host for them):
 //   GET {issuer}/.well-known/oauth-authorization-server
 // and the token endpoint comes from the discovery doc (lands on
 // /auth/oauth/token once AS Stage 4 ships).
@@ -845,6 +874,13 @@ export async function discoverAuthServer(env = process.env, { timeoutMs = 5000, 
   }
   if (!doc || typeof doc !== 'object') {
     throw new AuthDiscoveryError(`OAuth discovery returned a non-object document at ${url}`);
+  }
+  // RFC 8414 §3.3: the document's issuer must be the one it was fetched for.
+  const docIssuer = typeof doc.issuer === 'string' ? stripTrailingSlash(doc.issuer) : doc.issuer;
+  if (docIssuer !== issuer) {
+    throw new AuthDiscoveryError(
+      `OAuth discovery at ${url} names issuer ${JSON.stringify(doc.issuer)}, not the configured NOBLECLOAK_ISSUER ${issuer} — set NOBLECLOAK_ISSUER to the issuer the document names`
+    );
   }
   return doc;
 }

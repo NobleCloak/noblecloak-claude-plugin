@@ -30,8 +30,8 @@ function jwt(claims) {
   return `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
 }
 
-/** An env with a signed-in session for ORG on the production issuer. */
-function session({ claims = { sub: 'u1', org_id: ORG }, extra = {}, issuer = 'https://api.noblecloak.com' } = {}) {
+/** An env with a signed-in session for ORG on the production issuer (Core's, the plugin default). */
+function session({ claims = { sub: 'u1', org_id: ORG }, extra = {}, issuer = AUTH } = {}) {
   const state = makeStateDir();
   writeFileSync(join(state, 'auth.json'), JSON.stringify({ issuer, accessToken: jwt(claims), refreshToken: 'r', expiresAt: Date.now() + 3_600_000 }));
   return {
@@ -72,8 +72,21 @@ test('flags: --name, --out and --expires-in-days are honoured; bad days refused'
 });
 
 test('refuses when not signed in (exit 3) or the session has no org id', async () => {
-  await assert.rejects(resolveServicePrincipalInputs(inputsOf({ env: { NOBLECLOAK_STATE_DIR: makeStateDir(), NOBLECLOAK_ISSUER: 'https://api.noblecloak.com' } })), (e) => e.exit === 3);
+  await assert.rejects(resolveServicePrincipalInputs(inputsOf({ env: { NOBLECLOAK_STATE_DIR: makeStateDir() } })), (e) => e.exit === 3);
   await assert.rejects(resolveServicePrincipalInputs(inputsOf({ env: session({ claims: { sub: 'u1' } }) })), /no organization id/);
+});
+
+test('default configuration (no NOBLECLOAK_ISSUER): the saved production sign-in is used and the admin audience resolves', async () => {
+  const { NOBLECLOAK_ISSUER: _unset, ...env } = session(); // session() saves the default issuer
+  assert.equal(env.NOBLECLOAK_ISSUER, undefined);
+  const got = await resolveServicePrincipalInputs(inputsOf({ env }));
+  assert.equal(got.orgId, ORG);
+  assert.equal(got.authUrl, AUTH);
+  assert.equal(got.adminAudience, 'https://admin-api.noblecloak.com');
+  // a sign-in saved by an earlier plugin version under the API host is the same deployment
+  const legacy = { ...session({ issuer: 'https://api.noblecloak.com' }) };
+  delete legacy.NOBLECLOAK_ISSUER;
+  assert.equal((await resolveServicePrincipalInputs(inputsOf({ env: legacy }))).orgId, ORG);
 });
 
 test('refuses a session org id that is not a UUID before it reaches a path', async () => {

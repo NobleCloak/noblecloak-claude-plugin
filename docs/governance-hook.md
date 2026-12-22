@@ -92,7 +92,7 @@ host default (proceed) would silently bypass enforce mode. A test pins the budge
 |---|---|---|
 | `NOBLECLOAK_LOCAL_ENFORCE` | `false` (audit-only) | Flip to `true` to enforce server decisions |
 | `NOBLECLOAK_COO_URL` | `https://api.noblecloak.com` | COO API base; resolve endpoint is `{base}/v1/coo/local/resolve` |
-| `NOBLECLOAK_ISSUER` | `https://api.noblecloak.com` | OAuth issuer; endpoints discovered via `{issuer}/.well-known/oauth-authorization-server` |
+| `NOBLECLOAK_ISSUER` | `https://auth.noblecloak.com` | OAuth issuer (Core's); endpoints discovered via `{issuer}/.well-known/oauth-authorization-server`, whose `issuer` must equal this value (RFC 8414 §3.3; a mismatch fails discovery naming both). `https://api.noblecloak.com` serves the same document but it names `https://auth.noblecloak.com`, so setting that host here fails discovery |
 | `NOBLECLOAK_RESOLVE_TIMEOUT_MS` | `1500` | Per-attempt resolve timeout |
 | `NOBLECLOAK_STATE_DIR` | `~/.noblecloak/claude-plugin` | State dir override (auth.json, audit queue) — mainly for tests |
 | `NOBLECLOAK_MIGRATE_FROM` | unset | An old state directory (for example a checkout that was renamed or moved) to migrate from; preferred over `<plugin>/.local` when it holds an `auth.json`; see README "State" |
@@ -165,7 +165,11 @@ rotated refresh token or tear the file.
 A sign-in is used only against the issuer it was made at: `auth.json` records `issuer`
 (the `NOBLECLOAK_ISSUER` base at sign-in), and a file whose `issuer` differs from the current one,
 or has none (plugin 0.1.x), reads as signed out, so its tokens are neither sent to COO nor
-refreshed. `client.json` records `registrationEndpoint`; `/noblecloak-login` reuses the client
+refreshed. One exception, for production only: a sign-in saved with the legacy issuer
+`https://api.noblecloak.com` (the default before 0.2.9) counts as `https://auth.noblecloak.com`, and
+is read as that value, so nobody has to sign in again; reads do not write `auth.json`, the next
+refresh or login saves the new value.
+`client.json` records `registrationEndpoint`; `/noblecloak-login` reuses the client
 only when it matches the discovered `registration_endpoint`, and registers again otherwise.
 Token refresh goes through RFC 8414 discovery on `NOBLECLOAK_ISSUER` — the token endpoint comes
 from the discovery doc. **Core OAuth AS Stage 4 has shipped** (verified 2026-08-13: the beta

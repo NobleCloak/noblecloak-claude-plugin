@@ -38,7 +38,8 @@ import {
 // These can be overridden via environment variables for different environments.
 // Auth endpoints are NOT configured directly: they are discovered per RFC 8414
 // from {NOBLECLOAK_ISSUER}/.well-known/oauth-authorization-server (Core is the
-// OAuth 2.1 AS under the API host; the discovery document names its endpoints).
+// OAuth 2.1 AS; its issuer is auth.noblecloak.com in production and the API host
+// on beta; the discovery document names its endpoints).
 
 // The OAuth client_id is resolved at login time via ensureRegisteredClientId
 // (DCR-registered + persisted, or NOBLECLOAK_CLIENT_ID override) — not a constant.

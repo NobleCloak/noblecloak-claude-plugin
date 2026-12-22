@@ -325,7 +325,7 @@ test('401 → discovery doc without token_endpoint → refresh-failed with the S
   const stateDir = makeStateDir();
   seedAuth(stateDir, { issuer: stub.url });
   stub.resolveResponses = [{ status: 401, body: {} }];
-  stub.discoveryDoc = { issuer: 'x', authorization_endpoint: 'y' }; // current production state
+  stub.discoveryDoc = { issuer: stub.url, authorization_endpoint: 'y' }; // current production state
   const env = stubEnv(stub, stateDir, { NOBLECLOAK_LOCAL_ENFORCE: 'true' });
   delete env.NOBLECLOAK_DEV_TOKEN;
   const result = await runHook(hookInput({ tool_name: 'Edit', tool_input: { file_path: '/tmp/a' } }), env);

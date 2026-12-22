@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import {
   DEFAULT_ISSUER,
   discoverAuthServer,
+  dropTokenFor,
   getTokenEndpoint,
   refreshAuthState,
   refreshTokens,
@@ -65,12 +66,41 @@ test('discoverAuthServer: non-JSON 200 body → AuthDiscoveryError, not a raw Sy
 
 test('getTokenEndpoint: discovery doc without token_endpoint → AuthDiscoveryError naming Stage 4', async () => {
   const stub = await startStub();
-  stub.discoveryDoc = { issuer: 'x', authorization_endpoint: 'y' }; // no token_endpoint
+  stub.discoveryDoc = { issuer: stub.url, authorization_endpoint: 'y' }; // no token_endpoint
   try {
     await assert.rejects(
       getTokenEndpoint({ NOBLECLOAK_ISSUER: stub.url }),
       (err) => err instanceof AuthDiscoveryError && /Stage 4/.test(err.message) && /token_endpoint/.test(err.message)
     );
+  } finally {
+    await stub.close();
+  }
+});
+
+// ── RFC 8414 §3.3: the document's issuer is the configured issuer ──────────
+
+test('discoverAuthServer: a document naming another issuer is refused, naming both values', async () => {
+  const stub = await startStub();
+  stub.discoveryDoc = { issuer: 'https://auth.noblecloak.com', token_endpoint: `${stub.url}/auth/oauth/token` };
+  try {
+    await assert.rejects(
+      discoverAuthServer({ NOBLECLOAK_ISSUER: stub.url }),
+      (err) => err instanceof AuthDiscoveryError && err.message.includes('https://auth.noblecloak.com') && err.message.includes(stub.url)
+    );
+    stub.discoveryDoc = { token_endpoint: 'x' }; // no issuer at all
+    await assert.rejects(discoverAuthServer({ NOBLECLOAK_ISSUER: stub.url }), AuthDiscoveryError);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('discoverAuthServer: the matching issuer is accepted, with or without a trailing slash on either side', async () => {
+  const stub = await startStub();
+  try {
+    assert.equal((await discoverAuthServer({ NOBLECLOAK_ISSUER: stub.url })).issuer, stub.url);
+    assert.equal((await discoverAuthServer({ NOBLECLOAK_ISSUER: `${stub.url}/` })).issuer, stub.url);
+    stub.discoveryDoc = { issuer: `${stub.url}/`, token_endpoint: 'x' };
+    assert.equal((await discoverAuthServer({ NOBLECLOAK_ISSUER: stub.url })).token_endpoint, 'x');
   } finally {
     await stub.close();
   }
@@ -382,6 +412,73 @@ test('loadAuthState: a sign-in made against another issuer, or saved by 0.1.x wi
   assert.equal(readAuthFile(env)?.accessToken, 'stale-token', 'the file itself is left alone');
   seedAuth(dir, { issuer: undefined });
   assert.equal(loadAuthState(env), null, 'no issuer recorded (plugin 0.1.x)');
+});
+
+test('loadAuthState: a sign-in saved under the legacy production issuer is accepted under the default and never rewritten by a read', () => {
+  const dir = makeStateDir();
+  const env = { NOBLECLOAK_STATE_DIR: dir }; // default issuer: https://auth.noblecloak.com
+  for (const legacy of ['https://api.noblecloak.com', 'https://api.noblecloak.com/']) {
+    seedAuth(dir, { issuer: legacy });
+    const auth = loadAuthState(env);
+    assert.equal(auth?.accessToken, 'stale-token', `${legacy} accepted`);
+    assert.equal(auth.issuer, 'https://auth.noblecloak.com');
+    const onDisk = readFileSync(join(dir, 'auth.json'), 'utf-8');
+    assert.equal(JSON.parse(onDisk).issuer, legacy, 'a read leaves auth.json alone (it holds no auth lock)');
+    assert.equal(getBearerToken(env)?.token, 'stale-token');
+    assert.equal(readFileSync(join(dir, 'auth.json'), 'utf-8'), onDisk, 'getBearerToken does not write either');
+  }
+  seedAuth(dir, { issuer: 'https://auth.noblecloak.com' });
+  const before = readFileSync(join(dir, 'auth.json'), 'utf-8');
+  assert.equal(loadAuthState(env)?.accessToken, 'stale-token');
+  assert.equal(readFileSync(join(dir, 'auth.json'), 'utf-8'), before, 'a current-issuer file is not rewritten');
+});
+
+test('loadAuthState: the alias is production only — a beta sign-in is still rejected under the default, and an api. override keeps its own saved issuer', async () => {
+  const dir = makeStateDir();
+  seedAuth(dir, { issuer: 'https://api.beta.shared.bianoble.com' });
+  assert.equal(loadAuthState({ NOBLECLOAK_STATE_DIR: dir }), null, 'beta session under the production default');
+  assert.equal(readAuthFile({ NOBLECLOAK_STATE_DIR: dir }).issuer, 'https://api.beta.shared.bianoble.com', 'not rewritten');
+  seedAuth(dir, { issuer: 'https://auth.noblecloak.com' });
+  assert.equal(loadAuthState({ NOBLECLOAK_STATE_DIR: dir, NOBLECLOAK_ISSUER: 'https://api.beta.shared.bianoble.com' }), null, 'production session under a beta issuer');
+  seedAuth(dir, { issuer: 'https://api.noblecloak.com' });
+  const apiEnv = { NOBLECLOAK_STATE_DIR: dir, NOBLECLOAK_ISSUER: 'https://api.noblecloak.com' };
+  assert.equal(loadAuthState(apiEnv)?.accessToken, 'stale-token');
+  assert.equal(readAuthFile(apiEnv).issuer, 'https://api.noblecloak.com', 'not rewritten when the configured issuer is that value');
+  // A locked write (dropTokenFor needs no discovery) must keep the api. issuer: saving the canonical auth. value
+  // would make the next read under this override sign the user out.
+  seedAuth(dir, { issuer: 'https://api.noblecloak.com', tokens: { 'https://govern.example': { accessToken: 'g' } } });
+  await dropTokenFor('https://govern.example', apiEnv);
+  assert.equal(readAuthFile(apiEnv).issuer, 'https://api.noblecloak.com', 'a locked write keeps the api. issuer under the api. override');
+  assert.equal(loadAuthState(apiEnv)?.accessToken, 'stale-token', 'still signed in after the locked write');
+});
+
+test('refreshAuthState: a legacy api. sign-in is saved under auth.noblecloak.com once refreshed', async () => {
+  const dir = makeStateDir();
+  seedAuth(dir, { issuer: 'https://api.noblecloak.com', expiresAt: 1 });
+  const env = { NOBLECLOAK_STATE_DIR: dir, NOBLECLOAK_CLIENT_ID: 'preset-client' };
+  const realFetch = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    if (String(url).endsWith('/.well-known/oauth-authorization-server')) {
+      return Response.json({
+        issuer: 'https://auth.noblecloak.com',
+        token_endpoint: 'https://auth.noblecloak.com/oauth/token',
+        authorization_endpoint: 'https://auth.noblecloak.com/oauth/authorize',
+      });
+    }
+    return Response.json({ access_token: 'fresh', refresh_token: 'refresh-2', expires_in: 3600 });
+  };
+  try {
+    await refreshAuthState(env);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.ok(urls[0].startsWith('https://auth.noblecloak.com/.well-known/'), 'discovery goes to the default issuer');
+  const saved = readAuthFile(env);
+  assert.equal(saved.issuer, 'https://auth.noblecloak.com');
+  assert.equal(saved.refreshToken, 'refresh-2');
+  assert.equal(saved.accessToken, 'fresh');
 });
 
 test('refreshAuthState never sends a refresh token from another deployment to this one', async () => {
