@@ -347,7 +347,7 @@ test('status skips the probe on an expired token', async () => {
 });
 
 for (const [label, issuer, named] of [
-  ['another issuer', 'https://api.beta.example', /belongs to https:\/\/api\.beta\.example, not https:\/\/api\.noblecloak\.com; it is not used/],
+  ['another issuer', 'https://api.beta.example', /belongs to https:\/\/api\.beta\.example, not https:\/\/auth\.noblecloak\.com; it is not used/],
   ['no issuer (plugin 0.1.x)', undefined, /belongs to another deployment \(saved by plugin 0\.1\.x\)/],
 ]) {
   test(`status: a sign-in saved with ${label} is reported as not connected, and says why`, async () => {

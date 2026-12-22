@@ -51,7 +51,8 @@ let stub;
 let binDir;
 before(async () => {
   stub = await startStub();
-  stub.discoveryDoc = { issuer: 'https://auth.noblecloak.com' };
+  // the discovery document must name the configured issuer (the stub's own URL); the admin audience comes from the override below
+  stub.discoveryDoc = { issuer: stub.url };
   binDir = mkTmp('sp-bin-');
   const npx = join(binDir, 'npx');
   writeFileSync(npx, FAKE_NPX);
@@ -77,6 +78,7 @@ function start(mode, { args = [], onStderr = () => {} } = {}) {
     HOME: home,
     NOBLECLOAK_STATE_DIR: state,
     NOBLECLOAK_ISSUER: stub.url,
+    NOBLECLOAK_ADMIN_AUDIENCE: 'https://admin-api.noblecloak.com',
     NOBLECLOAK_MCP_FILE: join(state, 'absent.json'),
     NOBLECLOAK_GOVERN_URL: 'https://govern.noblecloak.com',
     FAKE_NPX_MODE: mode,
@@ -115,7 +117,7 @@ test('e2e: the CLI stderr (sign-in link) reaches the parent stderr live, stdout 
   const argv = JSON.parse(readFileSync(argvFile, 'utf-8'));
   assert.deepEqual(argv.slice(0, 4), ['-y', '@noblecloak/cli@0.1.2', 'sp', 'create']);
   assert.ok(argv.includes('--name=-scratch agent'));
-  assert.ok(argv.includes('--auth-url=https://auth.noblecloak.com'));
+  assert.ok(argv.includes(`--auth-url=${stub.url}`));
   assert.ok(argv.includes('--admin-audience=https://admin-api.noblecloak.com'));
 });
 
@@ -160,7 +162,7 @@ test('e2e: SIGINT during an interrupted create still shows the CLI "may or may n
   assert.equal(r.signal, null);
   assert.equal(r.code, 1);
   assert.match(r.stderr, /may or may not have applied the request/);
-  assert.match(r.stderr, /npx -y @noblecloak\/cli@0\.1\.2 sp list --org=11111111-2222-3333-4444-555555555555 --auth-url=https:\/\/auth\.noblecloak\.com --admin-audience=https:\/\/admin-api\.noblecloak\.com/);
+  assert.ok(r.stderr.includes(`npx -y @noblecloak/cli@0.1.2 sp list --org=11111111-2222-3333-4444-555555555555 --auth-url=${stub.url} --admin-audience=https://admin-api.noblecloak.com`), r.stderr);
 });
 
 test('runCli removes its signal handlers when the child closes, and when npx cannot be spawned', async () => {

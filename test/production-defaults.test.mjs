@@ -1,6 +1,6 @@
 /**
- * The shipped defaults select the production deployment: the issuer and COO
- * base are the production API host, the committed .mcp.json names the
+ * The shipped defaults select the production deployment: the issuer is Core's
+ * production issuer, the COO base is the production API host, the committed .mcp.json names the
  * production gateway, and that gateway derives the production govern origin,
  * which has a default approvals link. The NOBLECLOAK_* overrides still win.
  */
@@ -23,10 +23,10 @@ import { REPO_ROOT } from './helpers.mjs';
 
 const SHIPPED = { NOBLECLOAK_MCP_FILE: join(REPO_ROOT, '.mcp.json') };
 
-test('issuer and COO base default to the production API host', () => {
-  assert.equal(DEFAULT_ISSUER, 'https://api.noblecloak.com');
+test("the issuer defaults to Core's production issuer and the COO base to the production API host", () => {
+  assert.equal(DEFAULT_ISSUER, 'https://auth.noblecloak.com');
   assert.equal(DEFAULT_COO_URL, 'https://api.noblecloak.com');
-  assert.equal(issuerBaseUrl({}), 'https://api.noblecloak.com');
+  assert.equal(issuerBaseUrl({}), 'https://auth.noblecloak.com');
   assert.equal(cooBaseUrl({}), 'https://api.noblecloak.com');
 });
 

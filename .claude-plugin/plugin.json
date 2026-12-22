@@ -1,6 +1,6 @@
 {
   "name": "noblecloak",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Connect Claude Code to your NobleCloak workspace \u2014 governed local execution and your organization's entitled MCP tools",
   "author": {
     "name": "NobleCloak",
@@ -13,6 +13,5 @@
     "noblecloak",
     "mcp",
     "ai-tools"
-  ],
-  "privacyPolicyUrl": "https://docs.noblecloak.com/docs/guides/claude-plugin/privacy-and-governance"
+  ]
 }
