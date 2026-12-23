@@ -26,6 +26,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -34,7 +35,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { authHeaders, createDpopProof } from './dpop.mjs';
@@ -1977,8 +1978,12 @@ export function offlineSideEffectLevel(toolRef) {
 // value rides the spike's residual 60s human pass — if it turns out to differ,
 // only this table changes.
 
+/** CLAUDE_CODE_ENTRYPOINT the Claude desktop app's Code tab reports (checked 2026-12-23). */
+export const DESKTOP_ENTRYPOINT = 'claude-desktop';
+
 export const CHANNEL_BY_ENTRYPOINT = Object.freeze({
-  cli: 'interactive', // interactive Claude Code CLI/desktop (spike-expected; human pass pending)
+  cli: 'interactive', // interactive Claude Code CLI (spike-expected; human pass pending)
+  [DESKTOP_ENTRYPOINT]: 'interactive', // the desktop app's Code tab; a person is present
   'sdk-cli': 'headless', // claude -p (spike-verified 2026-06-05)
 });
 
@@ -1998,12 +2003,14 @@ export function detectChannel(entrypoint, agentId) {
 // from the same hook-process env CLAUDE_CODE_ENTRYPOINT as the channel signal.
 // Checked lookup table; anything unknown/future → 'unknown' (fail-safe — never
 // mislabel an unrecognized host). Known limitation carried from the channel
-// table: 'cli' covers BOTH the interactive CLI and the desktop app (the
-// entrypoint does not distinguish them), so both report surface 'claude-code';
-// if a distinct desktop entrypoint later surfaces, only this table changes.
+// table. The desktop app reports its own entrypoint ('claude-desktop'); its Code
+// tab is Claude Code, so it maps to surface 'claude-code' like the CLI (a distinct
+// desktop surface value is not defined). The raw entrypoint is kept in the local
+// PreToolUse record, so an unmapped host is visible there.
 
 export const SURFACE_BY_ENTRYPOINT = Object.freeze({
-  cli: 'claude-code', // interactive Claude Code CLI/desktop
+  cli: 'claude-code', // interactive Claude Code CLI
+  [DESKTOP_ENTRYPOINT]: 'claude-code', // the desktop app's Code tab
   'sdk-cli': 'claude-code', // claude -p (headless CLI) — still the claude-code surface
   // A Cowork cloud task. It stays 'headless' in CHANNEL_BY_ENTRYPOINT (absent there), and COO
   // stores `surface.reported` as a free string (1-64 chars), so 'cowork' needs no COO change.
@@ -2028,6 +2035,144 @@ export function detectSurface(env = process.env) {
   // up an inherited Object.prototype member. Object.hasOwn also guards an
   // absent/undefined key.
   return Object.hasOwn(SURFACE_BY_ENTRYPOINT, key) ? SURFACE_BY_ENTRYPOINT[key] : 'unknown';
+}
+
+// ── Desktop-app built-in tools and the raw entrypoint ──────────────────────
+//
+// The Claude desktop app registers its own in-process MCP servers (plan, pane
+// and PR-status tools). They are the client's own UI plumbing, not third-party
+// connectors, so the PreToolUse hook skips resolve for them — but only inside
+// the desktop app, and still writes the local record and ships audit events.
+// Exact full tool names, never a server id or a prefix: another tool on these
+// servers, or a name with a further `__` segment, is resolved like any other.
+// `Claude_Browser` and the UUID-named server are deliberately NOT here: they
+// stay resolved and governed like any other tool.
+
+export const DESKTOP_BUILTIN_TOOLS = Object.freeze([
+  'mcp__ccd_turn__update_plan',
+  'mcp__ccd_view__show_pane',
+  'mcp__ccd_pr__get_status',
+]);
+
+/** The server ids the built-ins live on. A user- or project-configured server with one of these ids voids the skip. */
+export const DESKTOP_BUILTIN_SERVER_IDS = Object.freeze(['ccd_turn', 'ccd_view', 'ccd_pr']);
+
+/** A configured server name as Claude Code turns it into a tool-name segment (characters outside [A-Za-z0-9_-] become `_`). */
+export function normalizeMcpServerName(name) {
+  return String(name).replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+/** `dir`, its real path, and every ancestor of both, deduplicated. */
+function selfAndAncestors(dir) {
+  const out = new Set();
+  const starts = [resolvePath(dir)];
+  try {
+    starts.push(realpathSync(dir));
+  } catch {
+    // A missing directory has no real path; its given path and ancestors are still checked.
+  }
+  for (let d of starts) {
+    for (;;) {
+      out.add(d);
+      const parent = dirname(d);
+      if (parent === d) break;
+      d = parent;
+    }
+  }
+  return [...out];
+}
+
+/**
+ * True when an MCP configuration the person controls defines a server whose
+ * tool-name segment is a built-in's id (after Claude Code's name normalization,
+ * so `ccd.turn` and `ccd turn` count), so a call to a built-in name may reach
+ * their server, not the desktop app's. Unknown counts as shadowed: a file that
+ * exists but cannot be read or parsed (any error other than "not found") makes
+ * the call resolve, never skip. Checked:
+ *   - `.claude.json` in CLAUDE_CONFIG_DIR (when set) and in the home directory, and
+ *     the older global `.config.json` in the config directory (default ~/.claude):
+ *     top-level `mcpServers`, and `mcpServers` of EVERY `projects` entry (not only
+ *     the current one: matching Claude Code's project-path resolution exactly is
+ *     not attempted);
+ *   - `.mcp.json` in the project directory (CLAUDE_PROJECT_DIR), the working
+ *     directory, their real paths, and every ancestor of each;
+ *   - the desktop app's claude_desktop_config.json (macOS path).
+ * Managed (admin) MCP configuration is the org's own and is not checked.
+ */
+export function builtinServerIdShadowed(env = process.env, { cwd, home } = {}) {
+  const homeDir = home ?? (env?.HOME || homedir());
+  const dirs = new Set();
+  for (const d of [env?.CLAUDE_PROJECT_DIR, cwd]) {
+    if (typeof d === 'string' && d.length > 0) for (const a of selfAndAncestors(d)) dirs.add(a);
+  }
+  const configDir =
+    typeof env?.CLAUDE_CONFIG_DIR === 'string' && env.CLAUDE_CONFIG_DIR.length > 0 ? env.CLAUDE_CONFIG_DIR : null;
+  // .claude.json in the home directory and in CLAUDE_CONFIG_DIR, and the older global config
+  // .config.json in the config directory (default ~/.claude), which Claude Code still reads
+  // MCP servers from when it is present.
+  const userConfigs = new Set([join(homeDir, '.claude.json'), join(configDir ?? join(homeDir, '.claude'), '.config.json')]);
+  if (configDir) userConfigs.add(join(configDir, '.claude.json'));
+  const files = [
+    ...[...userConfigs].map((path) => ({ path, userConfig: true })),
+    ...[...dirs].map((d) => ({ path: join(d, '.mcp.json') })),
+    { path: join(homeDir, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json') },
+  ];
+  const defines = (servers) =>
+    servers !== null &&
+    typeof servers === 'object' &&
+    Object.keys(servers).some((k) => DESKTOP_BUILTIN_SERVER_IDS.includes(normalizeMcpServerName(k)));
+  for (const { path, userConfig } of files) {
+    let text;
+    try {
+      text = readFileSync(path, 'utf8');
+    } catch (err) {
+      // Absent (or a path component is a file): nothing configured there.
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') continue;
+      return true;
+    }
+    let config;
+    try {
+      config = JSON.parse(text);
+    } catch {
+      return true;
+    }
+    if (config === null || typeof config !== 'object') return true;
+    if (defines(config.mcpServers)) return true;
+    if (userConfig && config.projects !== null && typeof config.projects === 'object') {
+      for (const entry of Object.values(config.projects)) {
+        if (entry !== null && typeof entry === 'object' && defines(entry.mcpServers)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Longest raw CLAUDE_CODE_ENTRYPOINT value kept in a record. */
+export const MAX_ENTRYPOINT_LEN = 64;
+
+/** The raw CLAUDE_CODE_ENTRYPOINT, bounded to MAX_ENTRYPOINT_LEN; undefined when unset or empty. */
+export function entrypointForRecord(env = process.env) {
+  const raw = env?.CLAUDE_CODE_ENTRYPOINT;
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  return raw.slice(0, MAX_ENTRYPOINT_LEN);
+}
+
+/**
+ * True for a desktop-app built-in tool: the entrypoint is the desktop app, the
+ * tool name is exactly one of DESKTOP_BUILTIN_TOOLS, and no MCP configuration
+ * the person controls defines a server with a built-in's id
+ * (builtinServerIdShadowed), and no agent definition is active. `opts.cwd` is the
+ * hook input's cwd, `opts.agentId`/`opts.agentType` its agent_id/agent_type;
+ * `opts.home` overrides the home directory (tests).
+ */
+export function isDesktopBuiltinTool(toolName, env = process.env, opts = {}) {
+  if (env?.CLAUDE_CODE_ENTRYPOINT !== DESKTOP_ENTRYPOINT) return false;
+  // Never while an agent definition is active — a subagent (agent_id) or a main thread
+  // started as an agent (agent_type without agent_id): its definition can declare its own
+  // mcpServers, which this check cannot see, so a built-in name there is resolved.
+  if (opts.agentId || opts.agentType) return false;
+  if (typeof toolName !== 'string' || !DESKTOP_BUILTIN_TOOLS.includes(toolName)) return false;
+  return !builtinServerIdShadowed(env, opts);
 }
 
 // ── Arg digest + per-tool safe summary (ADR-0033 §5 privacy decision) ─────
@@ -2131,6 +2276,8 @@ function basenameOrSelf(p) {
 //   tool_name: string,
 //   tool_ref: string,                      // 'tool:claude-code:*' | 'mcp__*'
 //   cwd?: string,
+//   entrypoint?: string,                   // raw CLAUDE_CODE_ENTRYPOINT, first 64 chars; local only
+//   client_builtin?: string,               // 'claude-desktop' when the call is a desktop built-in (no resolve)
 //   bn_invocation_channel: 'interactive' | 'headless',
 //   arg_digest: string,                    // SHA-256 hex (canonicalized tool_input)
 //   arg_summary: string,                   // per-tool safe summary — never raw args
@@ -2140,7 +2287,7 @@ function basenameOrSelf(p) {
 //     mode, source, side_effect_level,
 //     headless_degraded?, undegraded_mode?, reason?
 //   },
-//   decision: 'allow' | 'ask' | 'deny',    // what the hook actually emitted
+//   decision: 'allow' | 'ask' | 'deny' | 'defer', // what the hook emitted ('defer': no decision, client built-in)
 //   would_decision: 'allow' | 'ask' | 'deny', // what enforce mode would emit
 //   degraded: boolean,                     // resolve failed/timed out/unauthenticated/unparseable input
 //   degraded_reason?: string,              // e.g. 'timeout', 'http-503', 'no-token',
@@ -2296,6 +2443,13 @@ export function findPreRecord(toolUseId, env = process.env) {
   return null;
 }
 
+/** The client-built-in marker of a Pre record (the entrypoint that owns the tool), or undefined. */
+function clientBuiltinOf(pre) {
+  return typeof pre?.client_builtin === 'string' && pre.client_builtin.length > 0
+    ? pre.client_builtin.slice(0, MAX_ENTRYPOINT_LEN)
+    : undefined;
+}
+
 /**
  * Map a Pre-record to the shipped `data.decision` block (brief #3 D3 shape).
  * When no Pre record exists, degrade with explicit metadata rather than crash
@@ -2312,9 +2466,12 @@ export function decisionBlockFromPreRecord(pre, opts = {}) {
     };
   }
   const resolve = pre.resolve && typeof pre.resolve === 'object' ? pre.resolve : {};
+  const builtinSource = clientBuiltinOf(pre) ? `client-builtin:${clientBuiltinOf(pre)}` : undefined;
   const block = {
     mode: resolve.mode ?? (pre.degraded ? 'degraded' : 'unknown'),
-    source: resolve.source ?? (pre.degraded ? pre.degraded_reason || 'degraded' : 'unknown'),
+    // A client built-in was never resolved: mode stays 'unknown' (COO's degraded
+    // branch accepts a free-form source) and the source names the built-in.
+    source: resolve.source ?? builtinSource ?? (pre.degraded ? pre.degraded_reason || 'degraded' : 'unknown'),
     // Prefer the server-resolved level; when the resolve degraded we have none,
     // but the hook still classified the tool offline to pick its fail-mode —
     // record THAT (from tool_ref) so a degraded audit event explains why it
@@ -2324,7 +2481,8 @@ export function decisionBlockFromPreRecord(pre, opts = {}) {
     // A gateway-governed tool is NEVER locally enforced — the COO gateway is the
     // enforcement point. Force false regardless of what a stale/mismatched Pre
     // record claims, so enforce_active can't depend solely on pre being absent.
-    enforce_active: gatewayGoverned ? false : pre.enforce === true,
+    // A client built-in is never locally enforced either: the hook defers it to the client.
+    enforce_active: gatewayGoverned || builtinSource ? false : pre.enforce === true,
   };
   if (resolve.headless_degraded !== undefined) block.headless_degraded = resolve.headless_degraded;
   if (resolve.reason !== undefined) block.reason = resolve.reason;
@@ -2369,12 +2527,15 @@ export function outcomeFromPostInput(input) {
  * stamped from the JWT SERVER-side; the laptop body carries only the local
  * provenance marker so ingest can distinguish local-execution rows.
  */
-function localGovernanceBlock() {
-  return { provenance: 'local_execution' };
+function localGovernanceBlock(pre) {
+  // COO strips unknown keys inside `data` but stores `bn_governance` members, so the
+  // client-built-in marker rides here (the entrypoint value that owns the tool).
+  const builtin = clientBuiltinOf(pre);
+  return { provenance: 'local_execution', ...(builtin ? { client_builtin: builtin } : {}) };
 }
 
-/** Compose a CloudEvents 1.0 envelope (the ingest wire shape). */
-function buildEnvelope(ceType, ceId, runId, data, ts = new Date().toISOString()) {
+/** Compose a CloudEvents 1.0 envelope (the ingest wire shape). `pre` (optional) is the joined Pre record. */
+function buildEnvelope(ceType, ceId, runId, data, ts = new Date().toISOString(), pre = null) {
   return {
     specversion: '1.0',
     id: ceId,
@@ -2383,7 +2544,7 @@ function buildEnvelope(ceType, ceId, runId, data, ts = new Date().toISOString())
     subject: runId,
     time: ts,
     data,
-    bn_governance: localGovernanceBlock(),
+    bn_governance: localGovernanceBlock(pre),
   };
 }
 
@@ -2460,10 +2621,11 @@ export function buildToolCallEnvelopes(input, pre, opts = {}) {
     deriveCeId(input.tool_use_id, 'post'),
     input.session_id,
     { ...base, outcome: outcomeFromPostInput(input) },
-    ts
+    ts,
+    pre
   );
   if (gatewayGoverned) return [postEnvelope];
-  const preEnvelope = buildEnvelope(ceType, deriveCeId(input.tool_use_id, 'pre'), input.session_id, { ...base }, ts);
+  const preEnvelope = buildEnvelope(ceType, deriveCeId(input.tool_use_id, 'pre'), input.session_id, { ...base }, ts, pre);
   return [preEnvelope, postEnvelope];
 }
 
@@ -3314,7 +3476,7 @@ export function drainUnshippedPreEnvelopes(env = process.env, ts = new Date().to
     if (typeof pre.session_id !== 'string') continue; // no run_id — cannot attach
     const ceType = toolCallCeType(pre);
     const data = toolCallDataFromPre(pre);
-    const envelope = buildEnvelope(ceType, deriveCeId(pre.tool_use_id, 'pre'), pre.session_id, data, ts);
+    const envelope = buildEnvelope(ceType, deriveCeId(pre.tool_use_id, 'pre'), pre.session_id, data, ts, pre);
     out.push({ toolUseId: pre.tool_use_id, envelope });
   }
   return out;
