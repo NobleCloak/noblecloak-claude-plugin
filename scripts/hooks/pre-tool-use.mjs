@@ -31,8 +31,11 @@ import {
   bearerOf,
   budgetClock,
   cooBaseUrl,
+  DESKTOP_ENTRYPOINT,
   detectChannel,
+  entrypointForRecord,
   failModeDecision,
+  isDesktopBuiltinTool,
   isNobleCloakMcpTool,
   isEnforceMode,
   isRejectedRefresh,
@@ -78,6 +81,20 @@ function emit(decision, reason) {
       },
     })
   );
+}
+
+/**
+ * Emit NO permission decision, so the client's own permission rules decide, exactly
+ * as without this plugin. Pending notices still ride along as `systemMessage`.
+ */
+function emitNoDecision() {
+  let notices = [];
+  try {
+    notices = takeNotices(currentSessionId);
+  } catch {
+    notices = [];
+  }
+  if (notices.length > 0) process.stdout.write(JSON.stringify({ systemMessage: notices.join('\n') }));
 }
 
 function logErr(message) {
@@ -295,6 +312,38 @@ async function main(startedAt) {
   const channel = detectChannel(process.env.CLAUDE_CODE_ENTRYPOINT, input.agent_id);
   const digest = argDigest(input.tool_input);
   const summary = argSummary(toolName, input.tool_input, input.cwd);
+  const entrypoint = entrypointForRecord(process.env);
+
+  // The desktop app's own UI tools (exact tool names, only when the entrypoint is the
+  // desktop app and no MCP config the person controls defines a server with their ids):
+  // no resolve call and NO decision — the client's own permission rules decide, as without
+  // this plugin, so a server that slips past the config check gains nothing from us. The
+  // local record is still written — marked client_builtin — so the call is audited and a
+  // misused skip stays visible. The PostToolUse hook ships the audit envelopes from it.
+  if (isDesktopBuiltinTool(toolName, process.env, { cwd: input.cwd, agentId: input.agent_id, agentType: input.agent_type })) {
+    appendAuditRecordBestEffort({
+      ts: new Date(startedAt).toISOString(),
+      hook_event: 'PreToolUse',
+      session_id: input.session_id,
+      tool_use_id: input.tool_use_id,
+      ...(input.agent_id ? { agent_id: input.agent_id } : {}),
+      ...(input.agent_type ? { agent_type: input.agent_type } : {}),
+      tool_name: toolName,
+      tool_ref: toolRef,
+      ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(entrypoint ? { entrypoint } : {}),
+      bn_invocation_channel: channel,
+      arg_digest: digest,
+      arg_summary: summary,
+      enforce,
+      client_builtin: DESKTOP_ENTRYPOINT,
+      decision: 'defer',
+      degraded: false,
+      duration_ms: Date.now() - startedAt,
+    });
+    emitNoDecision();
+    return;
+  }
 
   const requestBody = {
     tool_ref: toolRef,
@@ -323,6 +372,7 @@ async function main(startedAt) {
     tool_name: toolName,
     tool_ref: toolRef,
     ...(input.cwd ? { cwd: input.cwd } : {}),
+    ...(entrypoint ? { entrypoint } : {}),
     bn_invocation_channel: channel,
     arg_digest: digest,
     arg_summary: summary,

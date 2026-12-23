@@ -207,7 +207,7 @@ test('channel table: unknown/missing entrypoint is headless (fail-safe)', () => 
 });
 
 test('channel table is a checked lookup table, not an if/else guess', () => {
-  assert.deepEqual(CHANNEL_BY_ENTRYPOINT, { cli: 'interactive', 'sdk-cli': 'headless' });
+  assert.deepEqual(CHANNEL_BY_ENTRYPOINT, { cli: 'interactive', 'claude-desktop': 'interactive', 'sdk-cli': 'headless' });
 });
 
 // ── surface detection (D5a — session tool-call log brief 2026-07-09) ─────────
@@ -239,7 +239,7 @@ test('detectSurface: prototype-member entrypoint (toString) → unknown (prototy
 });
 
 test('surface table is a checked lookup table (locks the shape)', () => {
-  assert.deepEqual(SURFACE_BY_ENTRYPOINT, { cli: 'claude-code', 'sdk-cli': 'claude-code', remote_cowork: 'cowork' });
+  assert.deepEqual(SURFACE_BY_ENTRYPOINT, { cli: 'claude-code', 'claude-desktop': 'claude-code', 'sdk-cli': 'claude-code', remote_cowork: 'cowork' });
 });
 
 test('detectSurface: remote_cowork entrypoint → cowork, and the channel stays headless', () => {

@@ -155,7 +155,9 @@ async function startDeviceLogin() {
     resource,
     scope: SCOPES,
   });
-  writeDeviceSignIn({
+  // Under the auth lock, like every other write of device-signin.json: a worker from an earlier sign-in
+  // checks the record under the same lock, so it sees this one and stands down.
+  await withAuthLock(() => writeDeviceSignIn({
     state: 'pending',
     startedAt: new Date().toISOString(),
     expiresAt: Date.now() + grant.expiresInS * 1000,
@@ -168,7 +170,7 @@ async function startDeviceLogin() {
     tokenEndpoint: endpoints.tokenEndpoint,
     // The ephemeral key for this sign-in: it signs the polls and every later COO request.
     dpop: newDeviceKey(),
-  });
+  }));
   // stdio is ignored so the device code can never reach a log; the worker re-reads it from the 0600 file.
   spawn(process.execPath, [fileURLToPath(import.meta.url), DEVICE_WORKER_ARG], { detached: true, stdio: 'ignore', env: process.env }).unref();
   for (const line of deviceInstructions(grant)) console.log(line);
@@ -197,12 +199,16 @@ async function runDeviceWorker() {
       intervalS: pending.intervalS,
       dpop: pending.dpop,
       // Heartbeat for /noblecloak-status: a dead worker is told apart from one still waiting.
-      onPoll: ({ intervalMs }) => {
-        const current = readDeviceSignIn();
-        if (current?.deviceCode === pending.deviceCode) {
-          writeDeviceSignIn({ ...current, lastPollAt: Date.now(), intervalS: intervalMs / 1000 });
-        }
-      },
+      // Read-check-write under the auth lock: a newer sign-in, a logout or a loopback sign-in replaces or clears
+      // device-signin.json under the same lock. Unlocked, this write could put back a record they just replaced,
+      // and this superseded worker would then pass stillCurrent() and save its sign-in.
+      onPoll: ({ intervalMs }) =>
+        withAuthLock(() => {
+          const current = readDeviceSignIn();
+          if (current?.deviceCode === pending.deviceCode) {
+            writeDeviceSignIn({ ...current, lastPollAt: Date.now(), intervalS: intervalMs / 1000 });
+          }
+        }),
     });
     // The key binds the token only when the AS says so (token_type DPoP); a Bearer token has no use for it.
     const bound = String(tokens.token_type ?? '').toLowerCase() === 'dpop';
@@ -219,9 +225,12 @@ async function runDeviceWorker() {
       clearDeviceSignIn();
     });
   } catch (err) {
-    if (!stillCurrent()) return;
-    // Keep only what /noblecloak-status shows: the code and key are of no use once the grant failed.
-    writeDeviceSignIn({ state: 'failed', startedAt: pending.startedAt, failedAt: new Date().toISOString(), userCode: pending.userCode, reason: err.message });
+    // Under the lock for the same reason as the heartbeat: never overwrite a record a newer sign-in wrote.
+    await withAuthLock(() => {
+      if (!stillCurrent()) return;
+      // Keep only what /noblecloak-status shows: the code and key are of no use once the grant failed.
+      writeDeviceSignIn({ state: 'failed', startedAt: pending.startedAt, failedAt: new Date().toISOString(), userCode: pending.userCode, reason: err.message });
+    });
   }
 }
 

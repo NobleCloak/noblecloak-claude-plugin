@@ -137,7 +137,7 @@ export function deviceInstructions({ userCode, link, hasCompleteLink }) {
  * @param {{ privateJwk: object }} p.dpop   the key that signs every poll and binds the token
  * @param {(ms: number) => Promise<void>} [p.sleep]   replaceable in tests
  * @param {() => number} [p.now]                       replaceable in tests
- * @param {(poll: { intervalMs: number }) => void} [p.onPoll]   called before each poll request (the worker's heartbeat)
+ * @param {(poll: { intervalMs: number }) => void | Promise<void>} [p.onPoll]   called and awaited before each poll request (the worker's heartbeat)
  * @returns {Promise<object>} the token response
  */
 export async function pollForTokens({
@@ -161,7 +161,7 @@ export async function pollForTokens({
     if (now() >= expiresAt) {
       throw new DeviceFlowError('the code expired before it was approved; run /noblecloak-login again', { code: 'expired_token' });
     }
-    onPoll({ intervalMs });
+    await onPoll({ intervalMs });
     let response;
     try {
       response = await fetch(tokenEndpoint, {

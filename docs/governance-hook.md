@@ -120,9 +120,16 @@ This list is not exhaustive: it covers the variables with the largest effect on 
 ## Channel detection
 
 `bn_invocation_channel` is `interactive` only when the hook process env
-`CLAUDE_CODE_ENTRYPOINT` is a known interactive host (`cli`) **and** the hook input has no
-`agent_id` (i.e. not a subagent). Everything else — `sdk-cli` (`claude -p`), subagents,
-unknown entrypoints — is `headless` (fail-safe).
+`CLAUDE_CODE_ENTRYPOINT` is a known interactive host (`cli`, or `claude-desktop` for the
+Claude desktop app's Code tab) **and** the hook input has no `agent_id` (i.e. not a
+subagent). Everything else — `sdk-cli` (`claude -p`), `remote_cowork`, subagents (also under
+the desktop app), unknown entrypoints — is `headless` (fail-safe). The server turns a
+headless `ask` into a deny, so a host missing from this table gets denies where a person could
+have been asked.
+
+The hook also writes the raw `CLAUDE_CODE_ENTRYPOINT` (first 64 characters; absent when unset
+or empty) as `entrypoint` on the local PreToolUse record in the audit queue, so an unmapped host
+is visible there. It is not sent to COO.
 
 ## Surface attribution
 
@@ -130,8 +137,10 @@ Every tool-call event carries a `data.surface` block — **self-reported, best-e
 attribution**, not verified:
 
 - `reported` — which client host produced the call, derived from the hook process env
-  `CLAUDE_CODE_ENTRYPOINT` (`cli`/`sdk-cli` → `claude-code`). An unrecognized/future host is
-  `unknown` (fail-safe — never mislabel).
+  `CLAUDE_CODE_ENTRYPOINT` (`cli`/`claude-desktop`/`sdk-cli` → `claude-code`;
+  `remote_cowork` → `cowork`). The desktop app is `claude-code` too; there is no separate
+  desktop surface value. An unrecognized/future host is `unknown` (fail-safe — never
+  mislabel).
 - `version` — the plugin's own semver (from `.claude-plugin/plugin.json`); omitted when the
   manifest is unreadable.
 
@@ -143,6 +152,56 @@ token at ingest — it is deliberately **not** a slot in this client-supplied bl
 alike). Contrast `bn_corroborated_by: "action_ledger"`, which is stamped **only** on
 gateway-governed (NobleCloak MCP) `:post` records to mark them as corroborating the gateway's
 authoritative action-ledger audit.
+
+## Desktop built-in tools
+
+The Claude desktop app registers its own MCP servers for its UI: `ccd_turn` (plan),
+`ccd_view` (panes) and `ccd_pr` (PR status). Under enforcement a resolve would send these
+through default policy like any third-party tool. The PreToolUse hook therefore makes **no
+resolve call and returns no permission decision** for them, so the desktop app's own
+permission rules decide, exactly as without this plugin. It does so only when **all three**
+hold:
+
+- `CLAUDE_CODE_ENTRYPOINT` is exactly `claude-desktop`;
+- the tool name is exactly `mcp__ccd_turn__update_plan`, `mcp__ccd_view__show_pane` or
+  `mcp__ccd_pr__get_status`. Whole names only: another tool on these servers
+  (`mcp__ccd_pr__merge`), a name with a further `__` segment (`mcp__ccd_turn__evil__run`),
+  `ccd_turn2`, `plugin_x_ccd_turn` and a plugin-shipped `mcp__plugin_noblecloak_ccd_turn__*`
+  are all resolved;
+- no MCP configuration you control defines a server whose name becomes one of those ids.
+  Names are compared after Claude Code's normalization (characters outside
+  `[A-Za-z0-9_-]` become `_`, so `ccd.turn` and `ccd turn` count). Checked:
+  the older global `.config.json` in the config directory (`CLAUDE_CONFIG_DIR`, default
+  `~/.claude`); `.claude.json` in `CLAUDE_CONFIG_DIR` (when set) and in your home directory (top-level
+  `mcpServers` and the `mcpServers` of **every** `projects` entry); `.mcp.json` in the
+  project directory, the working directory, their real paths and every parent directory;
+  and the desktop app's `~/Library/Application Support/Claude/claude_desktop_config.json`.
+  A file that exists but cannot be read or parsed counts as defining one.
+
+The hook defers rather than allows: the client's own permission rules decide, and NobleCloak
+neither allows nor resolves the call. Those rules may approve it without a prompt (an allow
+rule, auto mode, or the desktop app's own handling of its tools), so a server that got past
+the configuration check is not blocked by NobleCloak either; the audit record still shows it
+as a client built-in. The tool names are not authenticated, so this residual cannot be closed
+on the client: it is bounded to these three names, under `claude-desktop`, and audited.
+
+While an agent definition is active (a subagent, or a main thread started as an agent, i.e.
+the hook input carries `agent_id` or `agent_type`) the skip never applies: an agent
+definition can declare its own MCP servers, which this check cannot see, so the three names are resolved there like any other
+tool (and, being headless, an `ask` becomes a deny under enforcement).
+
+Elsewhere (`cli`, `remote_cowork`, no entrypoint) the same names are resolved like any other
+MCP tool. The skip is still audited: the hook writes the local PreToolUse record with
+`client_builtin: "claude-desktop"`, `decision: "defer"` and no `resolve`, and the
+PostToolUse hook ships the `:pre` and `:post` events with
+`bn_governance.client_builtin: "claude-desktop"` and `data.decision` of
+`{ mode: "unknown", source: "client-builtin:claude-desktop", enforce_active: false }` (no
+`would_have_been`). COO keeps `bn_governance` members, whereas it drops unknown keys inside
+`data`, so the marker is carried there.
+
+Not skipped: `mcp__Claude_Browser__*` (it runs JavaScript and acts on websites), the
+UUID-named server, `claude_ai_*` connectors and `plugin_*` servers. They are resolved and
+governed as before; classifying them is separate work.
 
 ## Per-call audit records (the seam for the audit emitter)
 

@@ -206,6 +206,36 @@ test('a denied approval leaves a failed record for /noblecloak-status and no sig
 });
 
 test('a worker whose device-signin.json was replaced does not save its sign-in', async () => {
+  const dirBox = {};
+  let polls = 0;
+  let approvalsServed = 0;
+  const as = await authServer({
+    tokenReply: () => {
+      polls += 1;
+      // A newer sign-in replaces the record while this worker waits on a poll (it holds no lock and writes
+      // nothing then, exactly as when the newer sign-in takes the auth lock). The next poll approves.
+      if (polls === 1) {
+        const file = join(dirBox.dir, 'device-signin.json');
+        writeFileSync(file, JSON.stringify({ ...readJson(file), deviceCode: 'A-NEWER-LOGIN' }));
+        return pending;
+      }
+      approvalsServed += 1;
+      return approved();
+    },
+  });
+  const { dir, env } = envFor(as);
+  dirBox.dir = dir;
+  try {
+    await runLogin(env, ['--device']);
+    await until(() => approvalsServed > 0, 'the worker to receive the approval');
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(existsSync(join(dir, 'auth.json')), false, 'the superseded worker discarded its result');
+  } finally {
+    await as.close();
+  }
+});
+
+test('security: the worker stamps device-signin.json only under the auth lock, so it never puts back a record a newer sign-in replaced', async () => {
   let approve = false;
   let approvalsServed = 0;
   const as = await authServer({
@@ -216,16 +246,77 @@ test('a worker whose device-signin.json was replaced does not save its sign-in',
     },
   });
   const { dir, env } = envFor(as);
+  const file = join(dir, 'device-signin.json');
+  const lock = join(dir, 'auth.json.lock');
   try {
     await runLogin(env, ['--device']);
-    const file = join(dir, 'device-signin.json');
-    await until(() => as.requests.some((r) => r.path === '/auth/oauth/token'), 'the first poll');
+    await until(() => existsSync(file) && readJson(file).lastPollAt !== undefined, 'the first heartbeat');
+    // A newer sign-in holds the auth lock while it replaces the record.
+    writeFileSync(lock, 'held-by-a-newer-sign-in');
+    await new Promise((r) => setTimeout(r, 150)); // let a heartbeat already inside the lock finish
+    const held = readFileSync(file, 'utf8');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(readFileSync(file, 'utf8'), held, 'no heartbeat write while another process holds the lock');
     writeFileSync(file, JSON.stringify({ ...readJson(file), deviceCode: 'A-NEWER-LOGIN' }));
+    rmSync(lock, { force: true });
     approve = true;
     await until(() => approvalsServed > 0, 'the worker to receive the approval');
-    await new Promise((r) => setTimeout(r, 200));
-    assert.equal(existsSync(join(dir, 'auth.json')), false, 'the superseded worker discarded its result');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(readJson(file).deviceCode, 'A-NEWER-LOGIN', 'the newer record was not overwritten');
+    assert.equal(existsSync(join(dir, 'auth.json')), false, 'the superseded worker saved nothing');
   } finally {
+    rmSync(lock, { force: true });
+    await as.close();
+  }
+});
+
+test('security: a new device sign-in writes device-signin.json only under the auth lock', async () => {
+  const as = await authServer({ tokenReply: () => pending });
+  const { dir, env } = envFor(as);
+  const lock = join(dir, 'auth.json.lock');
+  try {
+    writeFileSync(lock, 'held-by-another-sign-in');
+    const login = runLogin(env, ['--device']);
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(existsSync(join(dir, 'device-signin.json')), false, 'nothing written while another process holds the lock');
+    rmSync(lock, { force: true });
+    const { code } = await login;
+    assert.equal(code, 0);
+    assert.equal(readJson(join(dir, 'device-signin.json')).state, 'pending');
+  } finally {
+    rmSync(lock, { force: true });
+    await as.close();
+  }
+});
+
+test('security: a failed worker writes its failed record only under the auth lock, and not over a newer record', async () => {
+  const lockBox = {};
+  let denials = 0;
+  const as = await authServer({
+    tokenReply: () => {
+      // A newer sign-in takes the auth lock just as this worker's code is refused.
+      if (denials === 0) writeFileSync(lockBox.lock, 'held-by-a-newer-sign-in');
+      denials += 1;
+      return { status: 400, body: { error: 'access_denied' } };
+    },
+  });
+  const { dir, env } = envFor(as);
+  const file = join(dir, 'device-signin.json');
+  const lock = join(dir, 'auth.json.lock');
+  lockBox.lock = lock;
+  try {
+    await runLogin(env, ['--device']);
+    await until(() => denials > 0, 'the refusal');
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(readJson(file).state, 'pending', 'no failed record while another process holds the lock');
+    writeFileSync(file, JSON.stringify({ ...readJson(file), deviceCode: 'A-NEWER-LOGIN' }));
+    rmSync(lock, { force: true });
+    await new Promise((r) => setTimeout(r, 400));
+    const record = readJson(file);
+    assert.equal(record.deviceCode, 'A-NEWER-LOGIN');
+    assert.equal(record.state, 'pending', 'the newer record was not overwritten with a failed one');
+  } finally {
+    rmSync(lock, { force: true });
     await as.close();
   }
 });
@@ -268,20 +359,22 @@ test('/noblecloak-logout removes a pending device sign-in, so its worker saves n
 test('security: an approved worker saves only under the auth lock, and discards its result if a logout ran meanwhile', async () => {
   let approve = false;
   let approvalsServed = 0;
+  const lockBox = {};
   const as = await authServer({
     tokenReply: () => {
       if (!approve) return pending;
+      // Another process (a logout) takes the auth lock just as the approval is sent.
+      if (approvalsServed === 0) writeFileSync(lockBox.lock, 'held-by-logout');
       approvalsServed += 1;
       return approved();
     },
   });
   const { dir, env } = envFor(as);
   const lock = join(dir, 'auth.json.lock');
+  lockBox.lock = lock;
   try {
     await runLogin(env, ['--device']);
     await until(() => as.requests.some((r) => r.path === '/auth/oauth/token'), 'the first poll');
-    // Another process (a logout) holds the auth lock when the approval arrives.
-    writeFileSync(lock, 'held-by-logout');
     approve = true;
     await until(() => approvalsServed > 0, 'the worker to receive the approval');
     await new Promise((r) => setTimeout(r, 300));
