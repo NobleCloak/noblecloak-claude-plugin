@@ -14,6 +14,8 @@ node ${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs
 Report the output to the user. The script shows the governance session state (token validity), WHO the session is signed in as and WHICH org the hooks token is bound to, the configured MCP gateway URL, and a live catalog health probe (`Catalog: N tools visible to this session`); the live MCP connection itself is owned by Claude Code (`/mcp`).
 
 Interpretation guide:
+- `Signed in via: device code (RFC 8628)` → the session was signed in from a Cowork task (or with `--device`). In a Cowork task the status adds that the sign-in is bound to a key in the task's state folder and ends with the task; say so. With `--device` on a laptop there is no such line and the sign-in stays in the state folder across sessions. `Signed in via: loopback browser` is the ordinary sign-in.
+- `Device sign-in: waiting for approval of code …` → the person has not approved the code yet; they open the printed link on any device. `the background poller … is not running` → nothing has polled for the code recently, so approving it would not sign in; they run `/noblecloak-login` again. `expired` or `failed` → they run `/noblecloak-login` again.
 - "Not connected" / "Token expired" → suggest `/noblecloak-login`.
 - `Catalog: 0 tools visible` → the bound org has no cataloged tools; every tool call will fail with "not found in catalog". Suggest connecting an MCP service in that org, or re-running `/noblecloak-login` and picking another org on the consent page, then reconnecting via `/mcp`.
 - Wrong `Organization` → the org was chosen on the consent page; the user should re-run `/noblecloak-login`, pick the right org there, AND reconnect the MCP server from `/mcp` (it holds a separate token).

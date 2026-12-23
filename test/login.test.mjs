@@ -226,7 +226,7 @@ for (const bad of ['not-an-email', '@x.com', 'a@', 'a b@x.com', 'a@b@c.com', 'a@
       child.stderr.on('data', (d) => (out += d));
       const code = await new Promise((resolve) => child.on('close', resolve));
       assert.equal(code, 2, out);
-      assert.match(out, /^Usage: \/noblecloak-login \[you@yourcompany\.com\]\n$/);
+      assert.match(out, /^Usage: \/noblecloak-login \[--device\] \[you@yourcompany\.com\]\n$/);
       assert.equal(stub.requests?.length ?? 0, 0, 'no request reached the stub');
       assert.equal(out.includes('Opening browser'), false);
     } finally {
@@ -265,6 +265,20 @@ test('login-hint: more than one argument exits 2', async () => {
     const { env } = await loginEnv(stub);
     const child = spawn(process.execPath, [LOGIN_PATH, 'a@x.com', 'b@x.com'], { env, stdio: 'ignore' });
     assert.equal(await new Promise((resolve) => child.on('close', resolve)), 2);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('security: a loopback sign-in cancels a device sign-in still waiting for approval', async () => {
+  const stub = await asStub();
+  const { dir, env } = await loginEnv(stub);
+  writeFileSync(join(dir, 'device-signin.json'), JSON.stringify({ state: 'pending', deviceCode: 'older-device-login' }));
+  try {
+    const { result } = await runLogin(env);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(existsSync(join(dir, 'device-signin.json')), false, 'the pending device sign-in is gone, so its worker discards its result');
+    assert.equal(JSON.parse(readFileSync(join(dir, 'auth.json'), 'utf-8')).signInFlow, 'loopback');
   } finally {
     await stub.close();
   }

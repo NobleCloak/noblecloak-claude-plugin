@@ -18,6 +18,10 @@
  * (a gateway-side introspection ask). The output labels the org as the HOOKS
  * token's binding for exactly this reason.
  *
+ * Which flow signed the session in (loopback browser or device code), when its
+ * access token expires, and a device sign-in still waiting for approval
+ * (<state dir>/device-signin.json) are printed too.
+ *
  * Local governance/audit state (always printed, logged in or not): sign-in
  * state (signed out since/why, from <state dir>/signed-out.json), token expiry, the
  * current token's org vs the org bound to this session's audit run (when
@@ -41,6 +45,7 @@ import {
   probeCatalog,
   tokenIdentity,
 } from './lib/governance.mjs';
+import { pollerLooksDead, readDeviceSignIn } from './lib/device-flow.mjs';
 
 function kb(bytes) {
   return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
@@ -101,6 +106,45 @@ function printLocalAudit() {
   }
 }
 
+/** A device sign-in that is waiting for approval, or whose last attempt failed (device-signin.json). */
+function printDeviceSignIn() {
+  const d = readDeviceSignIn();
+  if (!d) return;
+  if (d.state === 'pending') {
+    if (Date.now() >= d.expiresAt) {
+      console.log(`Device sign-in: the code ${d.userCode} expired before it was approved. Run /noblecloak-login again.`);
+    } else if (pollerLooksDead(d)) {
+      console.log(
+        `Device sign-in: the background poller for code ${d.userCode} is not running (last poll ${
+          Number.isFinite(d.lastPollAt) ? new Date(d.lastPollAt).toISOString() : 'never'
+        }), so approving it will not sign you in. Run /noblecloak-login again.`
+      );
+    } else {
+      console.log(
+        `Device sign-in: waiting for approval of code ${d.userCode} until ${new Date(d.expiresAt).toISOString()}. ` +
+          `Open ${d.link} on any device to approve it.`
+      );
+    }
+  } else if (d.state === 'failed') {
+    console.log(`Device sign-in: failed at ${d.failedAt} — ${d.reason}. Run /noblecloak-login again.`);
+  }
+}
+
+/** Which flow signed the session in, and what ends it. Printed when there is a saved sign-in. */
+function printSignInFlow(a) {
+  const device = a.signInFlow === 'device';
+  // auth.json from before the field existed was always written by the loopback flow.
+  console.log(`Signed in via: ${device ? 'device code (RFC 8628)' : 'loopback browser'}${a.dpop ? '; tokens are DPoP-bound' : ''}`);
+  console.log(`Access token expires: ${new Date(a.expiresAt).toISOString()} (renewed automatically while the sign-in lasts)`);
+  // Only a Cowork task has a fresh state folder per task; `--device` on a laptop keeps auth.json across sessions.
+  if (device && process.env.CLAUDE_CODE_ENTRYPOINT === 'remote_cowork') {
+    console.log(
+      '  This sign-in ends with the task: the key that binds it lives only in this task\'s state folder, ' +
+        'so a new Cowork task starts signed out. Run /noblecloak-login again there.'
+    );
+  }
+}
+
 let migrationMessage = null;
 try {
   const migration = migrateLegacyState();
@@ -117,6 +161,7 @@ const migratedFrom = readMigrationMarker();
 if (migratedFrom && !migrationMessage) console.log(`State migrated from ${migratedFrom.source} (${migratedFrom.at ?? 'unknown time'}).`);
 console.log(`Issuer: ${issuerBaseUrl()} (discovery: /.well-known/oauth-authorization-server)`);
 console.log(`Governance: COO ${cooBaseUrl()} — ${isEnforceMode() ? 'ENFORCE' : 'audit-only'} mode`);
+printDeviceSignIn();
 
 if (!auth) {
   console.log('Status: Not connected');
@@ -141,6 +186,7 @@ const gateway = mcp?.mcpServers?.noblecloak?.url ?? 'not configured';
 
 console.log(`Status: ${isExpired ? 'Token expired' : 'Connected'}`);
 console.log(`Authenticated: ${auth.authenticatedAt}`);
+printSignInFlow(auth);
 
 const identity = tokenIdentity(auth);
 if (identity?.sub) {
@@ -170,7 +216,7 @@ if (isExpired) {
 }
 
 // ── Catalog health probe ─────────────────────────────
-const probe = await probeCatalog(auth.accessToken);
+const probe = await probeCatalog(auth.accessToken, process.env, { credentials: auth });
 if (probe.ok) {
   console.log(`Catalog: ${probe.count} tools visible to this session.`);
   if (probe.count === 0) {

@@ -169,12 +169,14 @@ test('refresh.mjs: govern grant rejected → advice names /noblecloak-propose-to
 
 test('login replaces auth.json wholesale: its saved state carries no per-resource tokens (a re-login drops the govern token on purpose)', () => {
   // login.mjs is an interactive browser flow, so this pins the source: the object
-  // it saves is built from the fresh token response only, never spread from the old state.
+  // both flows save (buildAuthState) is built from the fresh token response only,
+  // never spread from the old state, and both flows save what it returns.
   const src = readFileSync(join(REPO_ROOT, 'scripts', 'login.mjs'), 'utf-8');
-  const literal = src.match(/const authState = \{[\s\S]*?\n {8}\};/)?.[0];
-  assert.ok(literal, 'authState literal found in login.mjs');
+  const literal = src.match(/function buildAuthState\([\s\S]*?\n\}\n/)?.[0];
+  assert.ok(literal, 'buildAuthState found in login.mjs');
   assert.doesNotMatch(literal, /\.\.\.(auth|existing|previous|old)\b|tokens\s*:/);
-  assert.match(src, /saveAuthState\(authState\)/);
+  assert.match(src, /saveAuthState\(authState\)/, 'the loopback flow saves it');
+  assert.match(src, /saveAuthState\(buildAuthState\(tokens, \{ signInFlow: 'device'/, 'the device flow saves it');
 });
 
 test('auth.json is written owner-only (0600) by saveTokenFor and again by a refresh rewrite', async () => {

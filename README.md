@@ -18,6 +18,10 @@ If you do not have a NobleCloak account yet, signing in creates one, with a
 personal workspace. Staff of an organisation that signs in with corporate SSO:
 `/noblecloak-login you@yourcompany.com`.
 
+In a Cowork task (no browser on `localhost`), type `/noblecloak-login`: it prints
+a code and a link to approve on another device. The sign-in ends with the task.
+See [docs/cowork-sign-in.md](docs/cowork-sign-in.md).
+
 Both the marketplace and the plugin are named `noblecloak`. Updates arrive
 through `/plugin marketplace update noblecloak` followed by
 `/plugin update noblecloak@noblecloak`. To install from a local clone instead,

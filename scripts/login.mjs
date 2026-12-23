@@ -14,13 +14,22 @@
  * The MCP connection itself is owned by Claude Code's native OAuth against the
  * committed, tokenless .mcp.json; this script does NOT write .mcp.json.
  *
+ * Where the loopback listener cannot work (CLAUDE_CODE_ENTRYPOINT=remote_cowork,
+ * a Cowork cloud task, or the --device flag) the script runs the RFC 8628 device
+ * flow instead (scripts/lib/device-flow.mjs): it prints a code and a link and
+ * returns; a detached worker (this file with --device-worker) polls until the
+ * person approves on another device, then saves auth.json with tokens bound to an
+ * ephemeral DPoP key. See docs/cowork-sign-in.md.
+ *
  * For tests only: NOBLECLOAK_NO_BROWSER=1 prints the URL without opening a
  * browser, and NOBLECLOAK_REDIRECT_PORT replaces the registered port (19284),
  * as in scripts/lib/pkce-flow.mjs.
  */
 
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes, createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import {
   AuthDiscoveryError,
   clearSignedOut,
@@ -32,7 +41,21 @@ import {
   migrateLegacyState,
   resolveResourceIndicator,
   saveAuthState,
+  withAuthLock,
 } from './lib/governance.mjs';
+import {
+  DeviceFlowError,
+  clearDeviceSignIn,
+  deviceInstructions,
+  newDeviceKey,
+  pollForTokens,
+  readDeviceSignIn,
+  requestDeviceCode,
+  writeDeviceSignIn,
+} from './lib/device-flow.mjs';
+
+/** Internal argument: the detached process that polls for an approved device sign-in. */
+const DEVICE_WORKER_ARG = '--device-worker';
 
 // ── Configuration ───────────────────────────────────────────────────────
 // These can be overridden via environment variables for different environments.
@@ -83,7 +106,123 @@ async function discoverEndpoints() {
     authorizationEndpoint: doc.authorization_endpoint,
     tokenEndpoint: doc.token_endpoint,
     registrationEndpoint: doc.registration_endpoint,
+    deviceAuthorizationEndpoint: doc.device_authorization_endpoint,
   };
+}
+
+/** The saved sign-in record shared by both flows. `extra` carries what only one flow knows. */
+function buildAuthState(tokens, extra) {
+  // The org binding is THE fact that decides which catalog every gateway
+  // tool call resolves against — decode it once
+  // and persist it alongside the tokens so /noblecloak-status can report
+  // it without re-decoding.
+  const claims = decodeJwtClaims(tokens.access_token) ?? {};
+  const orgId = typeof claims.org_id === 'string' ? claims.org_id : undefined;
+  const sub = typeof claims.sub === 'string' ? claims.sub : undefined;
+  return {
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token,
+    expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
+    tokenType: tokens.token_type || 'Bearer',
+    scope: tokens.scope || SCOPES,
+    authenticatedAt: new Date().toISOString(),
+    // The deployment this sign-in belongs to: loadAuthState ignores the
+    // file when NOBLECLOAK_ISSUER names another one.
+    issuer: issuerBaseUrl(),
+    ...(orgId ? { orgId } : {}),
+    ...(sub ? { sub } : {}),
+    ...extra,
+  };
+}
+
+// ── Device flow (RFC 8628) ──────────────────────────────────────────────
+
+/** True when the loopback flow cannot work here: a Cowork cloud task, or the person asked for --device. */
+function useDeviceFlow(device) {
+  return device || process.env.CLAUDE_CODE_ENTRYPOINT === 'remote_cowork';
+}
+
+/**
+ * Foreground half: get the code, print it, save what the worker needs, start the
+ * worker detached, and return. The command ends in a second or two with the code
+ * on screen; the worker keeps polling for up to the code's lifetime.
+ */
+async function startDeviceLogin() {
+  const endpoints = await discoverEndpoints();
+  const resource = resolveResourceIndicator();
+  const grant = await requestDeviceCode({
+    endpoints: { device_authorization_endpoint: endpoints.deviceAuthorizationEndpoint },
+    resource,
+    scope: SCOPES,
+  });
+  writeDeviceSignIn({
+    state: 'pending',
+    startedAt: new Date().toISOString(),
+    expiresAt: Date.now() + grant.expiresInS * 1000,
+    intervalS: grant.intervalS,
+    userCode: grant.userCode,
+    link: grant.link,
+    deviceCode: grant.deviceCode,
+    clientId: grant.clientId,
+    resource,
+    tokenEndpoint: endpoints.tokenEndpoint,
+    // The ephemeral key for this sign-in: it signs the polls and every later COO request.
+    dpop: newDeviceKey(),
+  });
+  // stdio is ignored so the device code can never reach a log; the worker re-reads it from the 0600 file.
+  spawn(process.execPath, [fileURLToPath(import.meta.url), DEVICE_WORKER_ARG], { detached: true, stdio: 'ignore', env: process.env }).unref();
+  for (const line of deviceInstructions(grant)) console.log(line);
+  console.log(
+    `The code is valid for ${Math.round(grant.expiresInS / 60)} minutes. This command does not wait: ` +
+      'once you approve, the sign-in completes in the background. Run /noblecloak-status to check it.'
+  );
+}
+
+/**
+ * Detached half: poll until approved, then save the sign-in exactly as the
+ * loopback flow does. A newer /noblecloak-login or /noblecloak-logout replaces or
+ * removes device-signin.json, and this worker then discards its result.
+ */
+async function runDeviceWorker() {
+  const pending = readDeviceSignIn();
+  if (pending?.state !== 'pending') return;
+  const stillCurrent = () => readDeviceSignIn()?.deviceCode === pending.deviceCode;
+  try {
+    const tokens = await pollForTokens({
+      tokenEndpoint: pending.tokenEndpoint,
+      deviceCode: pending.deviceCode,
+      clientId: pending.clientId,
+      resource: pending.resource,
+      expiresAt: pending.expiresAt,
+      intervalS: pending.intervalS,
+      dpop: pending.dpop,
+      // Heartbeat for /noblecloak-status: a dead worker is told apart from one still waiting.
+      onPoll: ({ intervalMs }) => {
+        const current = readDeviceSignIn();
+        if (current?.deviceCode === pending.deviceCode) {
+          writeDeviceSignIn({ ...current, lastPollAt: Date.now(), intervalS: intervalMs / 1000 });
+        }
+      },
+    });
+    // The key binds the token only when the AS says so (token_type DPoP); a Bearer token has no use for it.
+    const bound = String(tokens.token_type ?? '').toLowerCase() === 'dpop';
+    // Check-then-save under the auth lock: a logout or loopback sign-in clears device-signin.json under the
+    // same lock, so either it ran first (stillCurrent() is false and the result is discarded) or this save
+    // runs first and the logout then deletes it. Without the lock a logout could land between the check and
+    // the save, and this worker would sign the user back in.
+    await withAuthLock(() => {
+      if (!stillCurrent()) return;
+      // REPLACES auth.json wholesale, as the loopback flow does. `clientId` is the first-party client the grant
+      // was issued to; the refresh grant must present it (not a DCR client from client.json).
+      saveAuthState(buildAuthState(tokens, { signInFlow: 'device', clientId: pending.clientId, ...(bound ? { dpop: pending.dpop } : {}) }));
+      clearSignedOut();
+      clearDeviceSignIn();
+    });
+  } catch (err) {
+    if (!stillCurrent()) return;
+    // Keep only what /noblecloak-status shows: the code and key are of no use once the grant failed.
+    writeDeviceSignIn({ state: 'failed', startedAt: pending.startedAt, failedAt: new Date().toISOString(), userCode: pending.userCode, reason: err.message });
+  }
 }
 
 // ── Token Exchange ──────────────────────────────────────────────────────
@@ -185,34 +324,20 @@ async function login(loginHint) {
           resourceIndicator
         );
 
-        // The org binding is THE fact that decides which catalog every gateway
-        // tool call resolves against — decode it once
-        // and persist it alongside the tokens so /noblecloak-status can report
-        // it without re-decoding.
-        const claims = decodeJwtClaims(tokens.access_token) ?? {};
-        const orgId = typeof claims.org_id === 'string' ? claims.org_id : undefined;
-        const sub = typeof claims.sub === 'string' ? claims.sub : undefined;
-
         // Save auth state. This REPLACES auth.json wholesale on purpose: a re-login
         // may land on a different org, so per-resource tokens (`tokens`, e.g. govern)
         // bound to the old org are dropped and re-minted on next use.
-        const authState = {
-          accessToken: tokens.access_token,
-          refreshToken: tokens.refresh_token,
-          expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
-          tokenType: tokens.token_type || 'Bearer',
-          scope: tokens.scope || SCOPES,
-          authenticatedAt: new Date().toISOString(),
-          // The deployment this sign-in belongs to: loadAuthState ignores the
-          // file when NOBLECLOAK_ISSUER names another one.
-          issuer: issuerBaseUrl(),
-          ...(orgId ? { orgId } : {}),
-          ...(sub ? { sub } : {}),
-        };
-        saveAuthState(authState);
-        // A fresh sign-in ends any signed-out state (<state dir>/signed-out.json):
-        // the hooks resume COO calls on the next tool call.
-        clearSignedOut();
+        const authState = buildAuthState(tokens, { signInFlow: 'loopback' });
+        const orgId = authState.orgId;
+        await withAuthLock(() => {
+          // Cancel a device sign-in still waiting for approval first: its worker checks device-signin.json
+          // under this lock, so it discards its result instead of replacing this sign-in later.
+          clearDeviceSignIn();
+          saveAuthState(authState);
+          // A fresh sign-in ends any signed-out state (<state dir>/signed-out.json):
+          // the hooks resume COO calls on the next tool call.
+          clearSignedOut();
+        });
 
         const orgLine = orgId
           ? `<p>Organization: <code>${orgId}</code><br>
@@ -289,34 +414,49 @@ async function login(loginHint) {
 
 // ── Argument ────────────────────────────────────────────────────────────
 
-const USAGE = 'Usage: /noblecloak-login [you@yourcompany.com]';
+const USAGE = 'Usage: /noblecloak-login [--device] [you@yourcompany.com]';
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
 
 /**
- * The optional email argument, or null when absent. Exits 2 on anything else.
- * The command template passes $ARGUMENTS through a quoted heredoc, so no
- * argument arrives as one blank string; that counts as absent.
+ * `{ device, loginHint }`: the optional `--device` flag and the optional email
+ * (null when absent). Exits 2 on anything else.
+ * The command template passes $ARGUMENTS through a quoted heredoc as ONE argv
+ * entry, so the entries are split on white space first ("--device a@b.com" is
+ * one entry, two words). A blank entry counts as absent.
  */
-function parseLoginHint(args) {
-  if (args.length === 0 || (args.length === 1 && args[0].trim() === '')) return null;
-  if (args.length > 1 || !EMAIL_SHAPE.test(args[0])) {
+function parseLoginArgs(args) {
+  const words = args.flatMap((a) => a.split(/\s+/)).filter((w) => w !== '');
+  const device = words.includes('--device');
+  const rest = words.filter((w) => w !== '--device');
+  if (rest.length > 1 || (rest.length === 1 && !EMAIL_SHAPE.test(rest[0]))) {
     console.error(USAGE);
     process.exit(2);
   }
-  return args[0];
+  return { device, loginHint: rest[0] ?? null };
 }
 
 // ── Entry Point ─────────────────────────────────────────────────────────
 
 // Validated before migrateLegacyState(), so a bad argument makes no file,
 // browser or network call.
-const loginHint = parseLoginHint(process.argv.slice(2));
+if (process.argv[2] === DEVICE_WORKER_ARG) {
+  await runDeviceWorker();
+  process.exit(0);
+}
+const { device, loginHint } = parseLoginArgs(process.argv.slice(2));
 
 try {
   // Before login, so a client.json registered by an earlier install is reused
   // (when it was registered at the authorization server discovered now).
   const { message } = migrateLegacyState();
   if (message) console.log(message);
+  if (useDeviceFlow(device)) {
+    if (loginHint) {
+      console.log('Note: the email address is not used by the device sign-in; the approval page asks you to sign in.');
+    }
+    await startDeviceLogin();
+    process.exit(0);
+  }
   const { authState } = await login(loginHint);
   console.log('\nSuccess! NobleCloak governance is active.');
   if (authState.orgId) {
@@ -339,5 +479,8 @@ try {
   process.exit(0);
 } catch (err) {
   console.error(`\nLogin failed: ${err.message}`);
+  if (err instanceof DeviceFlowError && err.code === 'no_device_endpoint') {
+    console.error('Use /noblecloak-login without --device where a browser can reach this machine.');
+  }
   process.exit(1);
 }
