@@ -239,7 +239,12 @@ test('detectSurface: prototype-member entrypoint (toString) → unknown (prototy
 });
 
 test('surface table is a checked lookup table (locks the shape)', () => {
-  assert.deepEqual(SURFACE_BY_ENTRYPOINT, { cli: 'claude-code', 'sdk-cli': 'claude-code' });
+  assert.deepEqual(SURFACE_BY_ENTRYPOINT, { cli: 'claude-code', 'sdk-cli': 'claude-code', remote_cowork: 'cowork' });
+});
+
+test('detectSurface: remote_cowork entrypoint → cowork, and the channel stays headless', () => {
+  assert.equal(detectSurface({ CLAUDE_CODE_ENTRYPOINT: 'remote_cowork' }), 'cowork');
+  assert.equal(detectChannel('remote_cowork', undefined), 'headless');
 });
 
 // ── plugin version seam (D5 — surface.version sourced from the manifest) ─────
@@ -701,6 +706,15 @@ test('buildToolCallEnvelopes: every tool-call envelope carries a well-formed sur
       assert.equal('version' in env.data.surface, true);
       assert.equal(env.data.surface.version, pluginVersion());
     }
+  });
+});
+
+test('buildToolCallEnvelopes: a Cowork task reports surface cowork on both the pre and post envelope', () => {
+  withEntrypoint('remote_cowork', () => {
+    const pre = { tool_ref: 'tool:claude-code:bash', enforce: false, would_decision: 'allow', resolve: { mode: 'always_allow', source: 'default_side_effect', side_effect_level: 'read' } };
+    const envelopes = buildToolCallEnvelopes({ hook_event_name: 'PostToolUse', session_id: 's', tool_use_id: 't', tool_name: 'Bash', duration_ms: 1 }, pre);
+    assert.equal(envelopes.length, 2);
+    for (const env of envelopes) assert.equal(env.data.surface.reported, 'cowork');
   });
 });
 

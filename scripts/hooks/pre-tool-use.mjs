@@ -27,6 +27,8 @@ import {
   appendAuditRecord,
   argDigest,
   argSummary,
+  authHeaders,
+  bearerOf,
   budgetClock,
   cooBaseUrl,
   detectChannel,
@@ -99,12 +101,14 @@ async function readStdin() {
 
 // ── Resolve call ───────────────────────────────────────────────────────────
 
-async function postResolve(body, token, timeoutMs) {
-  const response = await fetch(`${cooBaseUrl()}${RESOLVE_PATH}`, {
+async function postResolve(body, bearer, timeoutMs) {
+  const url = `${cooBaseUrl()}${RESOLVE_PATH}`;
+  const response = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
+      // `DPoP <token>` plus a fresh proof for a device sign-in; a plain Bearer otherwise.
+      ...authHeaders(bearer.token, bearer, { method: 'POST', url }),
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
@@ -154,7 +158,7 @@ async function resolveWithAuth(body) {
     }
     let response;
     try {
-      response = await postResolve(body, bearer.token, attemptMs);
+      response = await postResolve(body, bearer, attemptMs);
     } catch (err) {
       const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
       return { ok: false, reason: timedOut ? 'timeout' : `unreachable: ${err.message}` };
@@ -163,7 +167,7 @@ async function resolveWithAuth(body) {
     if (response.status === 401 && attempt === 1 && bearer.source === 'auth-file' && bearer.refreshToken) {
       try {
         const updated = await refreshAuthState(process.env, { timeoutMs, deadline });
-        bearer = { token: updated.accessToken, source: 'auth-file', refreshToken: updated.refreshToken };
+        bearer = bearerOf(updated);
         continue; // retry once with the refreshed token
       } catch (err) {
         if (isRejectedRefresh(err)) {

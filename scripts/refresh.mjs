@@ -124,7 +124,18 @@ if (!auth) {
   // one-line call to action to Claude's context instead of a silent no-op.
   // (Never logged in is not a refresh failure: this stays out of the user's
   // face for plugin users who don't use governance.)
-  context.push('NobleCloak: governance not active — run /noblecloak-login (one click if you are already signed in).');
+  if (process.env.CLAUDE_CODE_ENTRYPOINT === 'remote_cowork') {
+    // A Cowork task: only the person can sign in (they approve a code on another device), and a
+    // model-run call to noblecloak.com may be blocked by the session's safety classifier. So the
+    // notice goes to the person too, and tells the model to leave the command to them.
+    const typeIt =
+      'NobleCloak: governance not active in this task — type /noblecloak-login to sign in. ' +
+      'You will get a code and a link to approve on another device.';
+    context.push(`${typeIt} Do not run /noblecloak-login yourself; ask the person to type it.`);
+    visible.push(typeIt);
+  } else {
+    context.push('NobleCloak: governance not active — run /noblecloak-login (one click if you are already signed in).');
+  }
   // A fully automatic browser login is intentionally NOT performed from this
   // SessionStart hook: it would block session start and exceed the 15s hook
   // timeout. NOBLECLOAK_AUTO_LOGIN=1 only escalates the reminder to a

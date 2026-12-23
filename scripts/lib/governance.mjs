@@ -37,6 +37,10 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { authHeaders, createDpopProof } from './dpop.mjs';
+
+export { authHeaders };
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Plugin root = repo root (this file lives at scripts/lib/). */
@@ -467,7 +471,7 @@ export function loadAuthState(env = process.env) {
  * reader never observes a torn/partial file (a torn auth.json parses as null
  * and reads as "not logged in").
  */
-function atomicWriteFileSync(filePath, contents, mode) {
+export function atomicWriteFileSync(filePath, contents, mode) {
   const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   writeFileSync(tmp, contents, mode === undefined ? undefined : { mode });
   try {
@@ -644,6 +648,20 @@ export function getTokenFor(resource, env = process.env) {
   return entry?.accessToken ? entry : null;
 }
 
+/**
+ * Run `fn` while holding the cross-process auth lock. For whole-session changes (a sign-in replacing auth.json,
+ * a logout deleting it, a device worker's check-then-save) that must not interleave with each other or with a
+ * refresh. `fn` may be async; the lock is released however it ends.
+ */
+export async function withAuthLock(fn, env = process.env, opts = {}) {
+  const lock = await acquireAuthLock(env, opts.deadline);
+  try {
+    return await fn();
+  } finally {
+    releaseAuthLock(lock.lockPath, lock.ownerToken);
+  }
+}
+
 /** Persist `entry` as the token for a NON-gateway `resource`, beside the gateway token. Requires an existing session. */
 export async function saveTokenFor(resource, entry, env = process.env, opts = {}) {
   const lock = await acquireAuthLock(env, opts.deadline);
@@ -761,7 +779,7 @@ export function gatewayUrl(env = process.env) {
  *   { ok: false, reason, detail? }     — 'no_gateway' | 'http_<status>' |
  *                                        'bad_response' | 'network'
  */
-export async function probeCatalog(token, env = process.env, { timeoutMs = 5000 } = {}) {
+export async function probeCatalog(token, env = process.env, { timeoutMs = 5000, credentials } = {}) {
   const gateway = gatewayUrl(env);
   if (!gateway) return { ok: false, reason: 'no_gateway' };
   let text;
@@ -774,7 +792,8 @@ export async function probeCatalog(token, env = process.env, { timeoutMs = 5000 
         'Content-Type': 'application/json',
         // The SDK transport requires both accept types (MCP Streamable HTTP).
         Accept: 'application/json, text/event-stream',
-        Authorization: `Bearer ${token}`,
+        // `credentials` is the saved sign-in ({ dpop, tokenType }); without it (or without a key) a plain Bearer.
+        ...authHeaders(token, credentials, { method: 'POST', url: gateway }),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 'catalog-probe', method: 'tools/list' }),
       signal: AbortSignal.timeout(timeoutMs),
@@ -1077,7 +1096,7 @@ const DEAD_GRANT_OAUTH_ERRORS = new Set(['invalid_grant', 'invalid_client', 'una
  * `deadline` (epoch ms, optional) caps discovery + token POST cumulatively.
  * Throws AuthDiscoveryError (discovery taxonomy) or TokenRefreshError.
  */
-export async function refreshTokens(refreshTokenStr, env = process.env, { timeoutMs = 5000, deadline, resource } = {}) {
+export async function refreshTokens(refreshTokenStr, env = process.env, { timeoutMs = 5000, deadline, resource, dpop, clientId: signedInClientId } = {}) {
   const tokenEndpoint = await getTokenEndpoint(env, { timeoutMs, deadline });
   const budgetMs = remainingBudgetMs(deadline, timeoutMs);
   if (budgetMs <= 0) {
@@ -1090,10 +1109,15 @@ export async function refreshTokens(refreshTokenStr, env = process.env, { timeou
   try {
     response = await fetch(tokenEndpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        // A DPoP-bound sign-in (device flow) proves possession of its key on the refresh grant too.
+        ...(dpop?.privateJwk ? { DPoP: createDpopProof(dpop, { method: 'POST', url: tokenEndpoint }) } : {}),
+      },
       body: new URLSearchParams({
         grant_type: 'refresh_token',
-        client_id: oauthClientId(env),
+        // A device sign-in was issued to the first-party client it recorded, not to the DCR client in client.json.
+        client_id: signedInClientId || oauthClientId(env),
         refresh_token: refreshTokenStr,
         // RFC 8707 §2.2: only a per-resource token (tokens[resource]) re-sends
         // its resource; the gateway token's grant is byte-for-byte unchanged.
@@ -1345,7 +1369,11 @@ async function refreshAuthStateLocked(env, opts, before, noteUsed) {
         throw err;
       }
     }
-    const tokens = await refreshTokens(auth.refreshToken, env, opts);
+    const tokens = await refreshTokens(auth.refreshToken, env, {
+      ...opts,
+      ...(auth.dpop ? { dpop: auth.dpop } : {}),
+      ...(auth.clientId ? { clientId: auth.clientId } : {}),
+    });
     const updated = {
       ...auth,
       accessToken: tokens.access_token,
@@ -1623,6 +1651,21 @@ function clearRefreshBackoff(env) {
 }
 
 /**
+ * The bearer record for a saved sign-in. `tokenType` and `dpop` (the sign-in's
+ * ephemeral key, device flow only) tell `authHeaders` whether to send
+ * `DPoP <token>` plus a proof or a plain Bearer.
+ */
+export function bearerOf(auth) {
+  return {
+    token: auth.accessToken,
+    source: 'auth-file',
+    refreshToken: auth.refreshToken || null,
+    tokenType: auth.tokenType,
+    ...(auth.dpop ? { dpop: auth.dpop } : {}),
+  };
+}
+
+/**
  * Refresh for a COO call. Success clears the marker and the backoff; a rejected
  * grant writes the marker; a transient failure stamps the backoff. Returns a
  * usableBearer result.
@@ -1641,7 +1684,7 @@ async function refreshForUse(env, { deadline, timeoutMs, signedOut }) {
     });
     clearSignedOut(env);
     clearRefreshBackoff(env);
-    return { token: updated.accessToken, source: 'auth-file', refreshToken: updated.refreshToken || null, refreshed: true };
+    return { ...bearerOf(updated), refreshed: true };
   } catch (err) {
     if (err?.code === 'SIGNED_OUT') return { token: null, reason: 'signed-out', error: err };
     if (isRejectedRefresh(err)) {
@@ -1681,7 +1724,7 @@ export async function usableBearer(env = process.env, { allowRefresh = true, dea
   }
 
   if (!isTokenExpired(auth, now())) {
-    return { token: auth.accessToken, source: 'auth-file', refreshToken: auth.refreshToken || null };
+    return bearerOf(auth);
   }
   if (!auth.refreshToken) {
     writeSignedOut('token expired and no refresh token', env, { credentialFp: credentialFingerprint(auth) });
@@ -1962,6 +2005,9 @@ export function detectChannel(entrypoint, agentId) {
 export const SURFACE_BY_ENTRYPOINT = Object.freeze({
   cli: 'claude-code', // interactive Claude Code CLI/desktop
   'sdk-cli': 'claude-code', // claude -p (headless CLI) — still the claude-code surface
+  // A Cowork cloud task. It stays 'headless' in CHANNEL_BY_ENTRYPOINT (absent there), and COO
+  // stores `surface.reported` as a free string (1-64 chars), so 'cowork' needs no COO change.
+  remote_cowork: 'cowork',
 });
 
 /**
@@ -1973,7 +2019,7 @@ export const SURFACE_BY_ENTRYPOINT = Object.freeze({
  * client block.
  *
  * @param {Record<string,string|undefined>} [env]  defaults to process.env
- * @returns {'claude-code'|'unknown'}
+ * @returns {'claude-code'|'cowork'|'unknown'}
  */
 export function detectSurface(env = process.env) {
   const key = env?.CLAUDE_CODE_ENTRYPOINT;
@@ -3000,7 +3046,7 @@ export async function emitAuditEvent(envelope, env = process.env, logErr) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${bearer.token}`,
+          ...authHeaders(bearer.token, bearer, { method: 'POST', url }),
         },
         body: JSON.stringify(envelope),
         signal: AbortSignal.timeout(DEFAULT_EVENT_TIMEOUT_MS),
