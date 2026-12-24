@@ -61,6 +61,7 @@ import { fileURLToPath } from 'node:url';
 import {
   buildSubagentEnvelope,
   buildToolCallEnvelopes,
+  captureCredentialId,
   ensureStateDir,
   findPreRecord,
   isNobleCloakMcpTool,
@@ -102,6 +103,20 @@ async function readStdin() {
   return Buffer.concat(chunks).toString('utf-8');
 }
 
+/**
+ * The credential the in-band envelopes are bound to (emitAuditEvent's
+ * `capturedUnder`): the joined Pre record's credential_id (null for a record
+ * from before it existed), or, with no Pre record (a gateway-governed :post, a
+ * subagent event), the credential in use now.
+ */
+function capturedUnderFor(input) {
+  if (input.hook_event_name === 'PostToolUse' || input.hook_event_name === 'PostToolUseFailure') {
+    const pre = typeof input.tool_use_id === 'string' ? findPreRecord(input.tool_use_id) : null;
+    if (pre) return typeof pre.credential_id === 'string' ? pre.credential_id : null;
+  }
+  return captureCredentialId();
+}
+
 /** Envelopes to emit for one hook input — empty when the event is not audited. */
 function envelopesFor(input) {
   switch (input.hook_event_name) {
@@ -134,10 +149,10 @@ function envelopesFor(input) {
  * immediately. The worker outlives this process and owns the POST/spill/drain
  * out-of-band, so the hook never blocks on the network.
  */
-function dispatchToWorker(envelopes, drain) {
+function dispatchToWorker(envelopes, drain, capturedUnder) {
   const dir = ensureStateDir();
   const payloadPath = join(dir, `audit-emit.${process.pid}.${randomBytes(4).toString('hex')}.json`);
-  writeFileSync(payloadPath, JSON.stringify({ envelopes, drain }));
+  writeFileSync(payloadPath, JSON.stringify({ envelopes, drain, capturedUnder }));
 
   const child = spawn(process.execPath, [WORKER_PATH, payloadPath], {
     detached: true,
@@ -193,7 +208,7 @@ async function main() {
   // Nothing to do: no envelopes (excluded/malformed event) AND no drain.
   if (envelopes.length === 0 && !drain) return;
 
-  dispatchToWorker(envelopes, drain);
+  dispatchToWorker(envelopes, drain, envelopes.length > 0 ? capturedUnderFor(input) : undefined);
 }
 
 // ── Never-block top level ──────────────────────────────────────────────────

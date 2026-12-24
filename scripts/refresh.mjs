@@ -25,6 +25,11 @@ import {
   loadAuthState,
   markNoticeShown,
   migrateLegacyState,
+  ORG_HOOK_CREDENTIAL_ENV,
+  orgHookCredentialMalformed,
+  orgHookOriginRefused,
+  orgHookModeNotice,
+  postNotice,
   readSignedOut,
   refreshAuthState,
   refreshTokenFor,
@@ -117,8 +122,41 @@ try {
 } catch (err) {
   console.error(`NobleCloak: state migration failed — ${err.message}`);
 }
+/**
+ * With the org hook credential set and no person signed in, governance still runs, on org
+ * policy only (or audit-only). Say so to the person, once per session: the notice goes through
+ * the per-session queue, so a resumed or compacted session's second SessionStart does not
+ * repeat it. Without a session id there is no once-per-session state, so it is shown directly.
+ * Returns true when the session is in that mode.
+ */
+function noteOrgHookMode() {
+  const message = orgHookModeNotice();
+  if (!message) {
+    // A configured value that is not nch_-shaped is ignored; say so once (never echoing the value).
+    if (!process.env.NOBLECLOAK_DEV_TOKEN && (orgHookCredentialMalformed() || orgHookOriginRefused())) {
+      const bad = orgHookCredentialMalformed()
+        ? `NobleCloak: ${ORG_HOOK_CREDENTIAL_ENV} is set but is not an nch_ credential, so it is ignored.`
+        : `NobleCloak: ${ORG_HOOK_CREDENTIAL_ENV} is set but NOBLECLOAK_COO_URL is not an https NobleCloak address, so the credential is not sent.`;
+      if (sessionId) postNotice('org-hook-malformed', bad, process.env, { sessionId });
+      else visible.push(bad);
+    }
+    return false;
+  }
+  if (sessionId) postNotice('org-hook-mode', message, process.env, { sessionId });
+  else visible.push(message);
+  return true;
+}
+
 const auth = loadAuthState();
+const orgHookCarriesSession = !auth && noteOrgHookMode();
+if (orgHookCarriesSession) {
+  // Nothing to sign in for the hooks to work: skip the "governance not active" reminder.
+  visible.push(...takeNotices(sessionId));
+  finish();
+}
 if (!auth) {
+  // A malformed-credential notice queued above (no auth, credential ignored) is shown with the login reminder.
+  visible.push(...takeNotices(sessionId));
   // Not logged in. The MCP connection is Claude Code's native OAuth (the
   // committed .mcp.json), but the governance hooks need auth.json — surface a
   // one-line call to action to Claude's context instead of a silent no-op.

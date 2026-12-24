@@ -30,6 +30,7 @@ import {
   authHeaders,
   bearerOf,
   budgetClock,
+  captureCredentialId,
   cooBaseUrl,
   DESKTOP_ENTRYPOINT,
   detectChannel,
@@ -41,6 +42,9 @@ import {
   isRejectedRefresh,
   mapModeToDecision,
   offlineSideEffectLevel,
+  ORG_HOOK_SOURCE,
+  orgHookModeNotice,
+  postNotice,
   refreshAuthState,
   remainingBudgetMs,
   resolveTimeoutMs,
@@ -163,6 +167,12 @@ async function resolveWithAuth(body) {
   let bearer = await usableBearer(process.env, { deadline, timeoutMs });
   if (!bearer.token) {
     return { ok: false, reason: bearer.reason };
+  }
+  if (bearer.source === ORG_HOOK_SOURCE && currentSessionId) {
+    // Covers a person who logged out mid-session: SessionStart never saw it. Same
+    // kind and text as SessionStart's notice, so it is shown once per session.
+    const notice = orgHookModeNotice();
+    if (notice) postNotice('org-hook-mode', notice, process.env, { sessionId: currentSessionId });
   }
 
   let attempt = 0;
@@ -295,6 +305,7 @@ async function main(startedAt) {
       hook_event: 'PreToolUse',
       session_id: typeof input.session_id === 'string' ? input.session_id : null,
       tool_use_id: typeof input.tool_use_id === 'string' ? input.tool_use_id : null,
+      credential_id: captureCredentialId(),
       ...(typeof input.tool_name === 'string' ? { tool_name: input.tool_name } : {}),
       ...(toolRef ? { tool_ref: toolRef } : {}),
       enforce,
@@ -326,6 +337,7 @@ async function main(startedAt) {
       hook_event: 'PreToolUse',
       session_id: input.session_id,
       tool_use_id: input.tool_use_id,
+      credential_id: captureCredentialId(),
       ...(input.agent_id ? { agent_id: input.agent_id } : {}),
       ...(input.agent_type ? { agent_type: input.agent_type } : {}),
       tool_name: toolName,
@@ -367,6 +379,7 @@ async function main(startedAt) {
     hook_event: 'PreToolUse',
     session_id: input.session_id,
     tool_use_id: input.tool_use_id,
+    credential_id: captureCredentialId(),
     ...(input.agent_id ? { agent_id: input.agent_id } : {}),
     ...(input.agent_type ? { agent_type: input.agent_type } : {}),
     tool_name: toolName,

@@ -1509,9 +1509,11 @@ export function tokenFingerprint(token) {
 }
 
 /** The user-visible sentence for a signed-out plugin. */
-export function signedOutMessage(marker) {
+export function signedOutMessage(marker, env = process.env) {
   const since = marker?.since ? ` since ${marker.since}` : '';
   const reason = marker?.reason ? ` (${marker.reason})` : '';
+  // The org hook credential never stands in for a rejected sign-in (ruled 2026-12-23),
+  // so the message is the same with or without it.
   return (
     `NobleCloak: signed out of governance${since}${reason}. Tool calls are not being ` +
     'checked against your policies or audited to NobleCloak. Run /noblecloak-login to sign back in.'
@@ -1540,7 +1542,7 @@ export function writeSignedOut(reason, env = process.env, { now = Date.now(), cr
     };
     ensureStateDir(env);
     atomicWriteFileSync(signedOutPath(env), JSON.stringify(marker));
-    if (!prev) postNotice('signed-out', signedOutMessage(marker), env);
+    if (!prev) postNotice('signed-out', signedOutMessage(marker, env), env);
   } catch {
     // best-effort — the expired token is still never sent (local expiry check)
   }
@@ -1699,15 +1701,46 @@ async function refreshForUse(env, { deadline, timeoutMs, signedOut }) {
 
 /**
  * The bearer a hook may send to COO, after the local expiry check:
- *   { token, source: 'dev' | 'auth-file', refreshToken, refreshed? }
+ *   { token, source: 'dev' | 'auth-file' | 'org-hook', refreshToken, refreshed? }
  * or, when nothing may be sent:
  *   { token: null, reason: 'no-token' | 'signed-out' | 'token-expired', error? }
  *
  * NOBLECLOAK_DEV_TOKEN (dev-only) is returned as-is: it has no known expiry and
  * the marker describes auth.json, not the override. `allowRefresh: false`
  * never touches the network (the token is used only if locally valid).
+ *
+ * When no one has signed in (no auth.json token, `no-token`) and
+ * NOBLECLOAK_ORG_HOOK_CREDENTIAL is set (and COO is an allowed origin), the result
+ * is that credential with source 'org-hook'. A usable person token always wins.
  */
-export async function usableBearer(env = process.env, { allowRefresh = true, deadline, timeoutMs, now = Date.now } = {}) {
+export async function usableBearer(env = process.env, opts = {}) {
+  const person = await personBearer(env, opts);
+  if (person.token) return person;
+  // A person's token always wins. The org hook credential stands in ONLY when no
+  // one has signed in (ruled 2026-12-23). A rejected or signed-out sign-in
+  // (`signed-out`) and an expired token awaiting a retry (`token-expired`) do
+  // not fall back: that would swap the person's policy for org-only policy and
+  // turn a fail-closed state into an open one.
+  // `no-token` also covers an auth.json that does not parse or belongs to another
+  // issuer: someone signed in there too, so signInPresent, not the parse, decides.
+  if (person.reason === 'no-token' && !signInPresent(env)) {
+    const credential = orgHookCredential(env);
+    if (credential) return { token: credential, source: ORG_HOOK_SOURCE, refreshToken: null };
+  }
+  return person;
+}
+
+/**
+ * True when someone has signed in on this machine, whether or not the sign-in is
+ * usable now: an auth.json file exists (even one that does not parse or belongs
+ * to another issuer) or a signed-out marker does. The org hook credential stands
+ * in only when this is false (ruled 2026-12-23).
+ */
+export function signInPresent(env = process.env) {
+  return existsSync(authFilePath(env)) || Boolean(readSignedOut(env));
+}
+
+async function personBearer(env, { allowRefresh = true, deadline, timeoutMs, now = Date.now } = {}) {
   if (env.NOBLECLOAK_DEV_TOKEN) {
     return { token: env.NOBLECLOAK_DEV_TOKEN, source: 'dev', refreshToken: null };
   }
@@ -1745,10 +1778,117 @@ export async function usableBearer(env = process.env, { allowRefresh = true, dea
  */
 export function cooCallsSuspended(env = process.env, now = Date.now()) {
   if (env.NOBLECLOAK_DEV_TOKEN) return false;
+  // A signed-out marker means someone signed in: the org hook credential does not stand in.
   if (readSignedOut(env)) return true;
   const auth = loadAuthState(env);
-  if (!auth?.accessToken) return true;
+  // No one signed in: the org hook credential, when usable, still makes calls.
+  if (!auth?.accessToken) return signInPresent(env) || !orgHookCredential(env);
   return isTokenExpired(auth, now) && refreshBackoffActive(auth, env, now);
+}
+
+// ── Org hook credential (unattended Cowork tasks) ──────────────────────────
+
+/** Env var an org admin's managed settings set for the admin-installed plugin. */
+export const ORG_HOOK_CREDENTIAL_ENV = 'NOBLECLOAK_ORG_HOOK_CREDENTIAL';
+/** `bearer.source` (and the audit record's `token_source`) for a call made with it. */
+export const ORG_HOOK_SOURCE = 'org-hook';
+
+/** The credential env var's value when shaped like `nch_…`, else null. Shape only: see orgHookCredential. */
+function orgHookCredentialValue(env) {
+  const value = String(env[ORG_HOOK_CREDENTIAL_ENV] ?? '').trim();
+  return /^nch_\S+$/.test(value) ? value : null;
+}
+
+/** Hosts (and their subdomains) the org hook credential may be sent to over https. */
+const ORG_HOOK_HOSTS = ['noblecloak.com', 'bianoble.com'];
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * True when the COO base URL is one the org hook credential may be sent to: https
+ * on a NobleCloak host (noblecloak.com or bianoble.com, or a subdomain), or a
+ * loopback address (local development and tests). NOBLECLOAK_COO_URL can come from
+ * user or project settings, so without this a redirected URL would receive the
+ * organization's credential. A URL with embedded user info is refused.
+ */
+export function orgHookOriginAllowed(env = process.env) {
+  let url;
+  try {
+    url = new URL(cooBaseUrl(env));
+  } catch {
+    return false;
+  }
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (LOOPBACK_HOSTS.has(host)) return url.protocol === 'http:' || url.protocol === 'https:';
+  if (url.protocol !== 'https:') return false;
+  return ORG_HOOK_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+/**
+ * The org hook credential (`nch_<kid>_<secret>`) from the hook's environment,
+ * or null when unset, not shaped like one, or COO is not an allowed origin
+ * (orgHookOriginAllowed). It is sent as a plain Bearer (COO keeps `nch_` outside
+ * API_DPOP_MODE) and only ever read here: it is never written to a record,
+ * state file, log line or stderr.
+ */
+export function orgHookCredential(env = process.env) {
+  const value = orgHookCredentialValue(env);
+  return value && orgHookOriginAllowed(env) ? value : null;
+}
+
+/** True when the credential env var holds a non-empty value that is not shaped like `nch_…` (so it is ignored). */
+export function orgHookCredentialMalformed(env = process.env) {
+  return String(env[ORG_HOOK_CREDENTIAL_ENV] ?? '').trim() !== '' && !orgHookCredentialValue(env);
+}
+
+/** True when an `nch_…` credential is set but COO is not an allowed origin, so it is not sent. */
+export function orgHookOriginRefused(env = process.env) {
+  return Boolean(orgHookCredentialValue(env)) && !orgHookOriginAllowed(env);
+}
+
+/**
+ * Which credential a hook would use right now, from local state alone (no
+ * network): 'dev', 'person' (someone has signed in, usable or not: signInPresent),
+ * 'org-hook:<fingerprint>' (no one signed in, the credential is usable) or
+ * 'none'. Stamped on each Pre record as `credential_id` so the drain sends a
+ * queued record only under the credential it was captured under. The
+ * fingerprint is a 16-hex sha256 prefix, never the value.
+ */
+export function captureCredentialId(env = process.env) {
+  if (env.NOBLECLOAK_DEV_TOKEN) return 'dev';
+  if (signInPresent(env)) return 'person';
+  const credential = orgHookCredential(env);
+  return credential ? `${ORG_HOOK_SOURCE}:${tokenFingerprint(credential)}` : 'none';
+}
+
+/**
+ * May a queued Pre record be sent under the credential in use now (`current`, a
+ * captureCredentialId value)? Under the org hook credential, only records
+ * captured under that same credential: never a person's records, records from
+ * before the credential was set, or records from another org's credential.
+ * Under a person (or the dev override), never records captured under an org
+ * hook credential, which would put the org's calls under that person. Records
+ * without a `credential_id` (written before it existed) count as a person's.
+ */
+export function preShipsUnder(pre, current) {
+  const captured = typeof pre?.credential_id === 'string' ? pre.credential_id : null;
+  const orgPrefix = `${ORG_HOOK_SOURCE}:`;
+  if (current.startsWith(orgPrefix)) return captured === current;
+  return !(captured && captured.startsWith(orgPrefix));
+}
+
+/**
+ * The once-per-session notice for a session that runs on the org hook
+ * credential (no person signed in), or null when it does not. The wording
+ * follows the enforcement switch: enforcing, COO applies org-level policy only
+ * (no per-person rules); otherwise calls are recorded and nothing is blocked.
+ * It names no secret.
+ */
+export function orgHookModeNotice(env = process.env) {
+  if (!orgHookCredential(env) || env.NOBLECLOAK_DEV_TOKEN || signInPresent(env)) return null;
+  return isEnforceMode(env)
+    ? 'NobleCloak: no one is signed in to this task, so governance runs on your organization\u2019s policy only (not any one person\u2019s rules). Type /noblecloak-login to add yours.'
+    : 'NobleCloak: no one is signed in to this task, so governance is audit-only: tool calls are recorded under your organization and none are blocked. Type /noblecloak-login to sign in.';
 }
 
 // ── User-visible notices (once per session) ───────────────────────────────
@@ -2282,7 +2422,9 @@ function basenameOrSelf(p) {
 //   arg_digest: string,                    // SHA-256 hex (canonicalized tool_input)
 //   arg_summary: string,                   // per-tool safe summary — never raw args
 //   enforce: boolean,                      // mode at decision time
-//   token_source?: 'dev' | 'auth-file',
+//   token_source?: 'dev' | 'auth-file' | 'org-hook',
+//   credential_id?: string,                // captureCredentialId() at capture: 'dev' | 'person' |
+//                                          //   'org-hook:<sha256 prefix>' | 'none'; gates the drain
 //   resolve?: {                            // server response — absent when degraded
 //     mode, source, side_effect_level,
 //     headless_degraded?, undegraded_mode?, reason?
@@ -2669,6 +2811,20 @@ export const EMIT_SPILLED = 'spilled';
  * marks the record dead so the drain never re-sends it.
  */
 export const EMIT_REJECTED = 'rejected';
+/**
+ * emitAuditEvent outcome: the envelope's record was captured under a different
+ * credential from the one usable now (preShipsUnder), so it was not sent. It is
+ * kept: a :pre stays unshipped in the queue (not marked shipped or dead) and the
+ * envelope is spilled as a local copy. No network, no breaker change.
+ */
+export const EMIT_HELD = 'held';
+
+/** The captureCredentialId-style id of the bearer actually in use: 'dev', 'person' or 'org-hook:<fp>'. */
+function bearerCredentialId(bearer) {
+  if (bearer.source === 'dev') return 'dev';
+  if (bearer.source === ORG_HOOK_SOURCE) return `${ORG_HOOK_SOURCE}:${tokenFingerprint(bearer.token)}`;
+  return 'person';
+}
 
 /**
  * COO error codes that make a refusal permanent, by HTTP status. Only these are
@@ -3158,8 +3314,16 @@ export function recordWorkerDegraded(reason, env = process.env) {
  * is checked against its local expiry first and refreshed once if expired (a
  * known-expired token is never sent); a signed-out plugin makes no COO call.
  */
-export async function emitAuditEvent(envelope, env = process.env, logErr) {
+export async function emitAuditEvent(envelope, env = process.env, logErr, { capturedUnder } = {}) {
   const bearer = await usableBearer(env, { deadline: Date.now() + DEFAULT_TOTAL_BUDGET_MS });
+  // `capturedUnder` (a captureCredentialId value, or null for a record written before
+  // credential_id existed) binds the envelope to the credential its record was captured
+  // under. The bearer is read again here, after any sign-in or logout since, so the check
+  // sits at the send itself: a mismatch is held, never sent under another identity.
+  if (bearer.token && capturedUnder !== undefined && !preShipsUnder({ credential_id: capturedUnder }, bearerCredentialId(bearer))) {
+    spillAuditEventGuarded(envelope, env, logErr);
+    return EMIT_HELD;
+  }
   if (!bearer.token) {
     // Logged out (no auth.json, signed-out marker, or an expired token whose
     // refresh did not succeed) is NOT an outage — never touch the breaker here,
@@ -3469,15 +3633,17 @@ export function releaseDrainLock(lock) {
  */
 export function drainUnshippedPreEnvelopes(env = process.env, ts = new Date().toISOString(), cap = drainCap(env)) {
   const shipped = loadShippedSet(env);
+  const current = captureCredentialId(env);
   const out = [];
   for (const pre of readPreRecords(env)) {
     if (out.length >= cap) break; // bounded per-drain work — oldest N only
     if (shipped.has(pre.tool_use_id)) continue;
     if (typeof pre.session_id !== 'string') continue; // no run_id — cannot attach
+    if (!preShipsUnder(pre, current)) continue; // captured under another credential — stays queued
     const ceType = toolCallCeType(pre);
     const data = toolCallDataFromPre(pre);
     const envelope = buildEnvelope(ceType, deriveCeId(pre.tool_use_id, 'pre'), pre.session_id, data, ts, pre);
-    out.push({ toolUseId: pre.tool_use_id, envelope });
+    out.push({ toolUseId: pre.tool_use_id, envelope, capturedUnder: typeof pre.credential_id === 'string' ? pre.credential_id : null });
   }
   return out;
 }
