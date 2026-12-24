@@ -42,7 +42,6 @@ import {
   markPreDead,
   markPreShipped,
   readBreaker,
-  readSignedOut,
   recordWorkerDegraded,
   releaseDrainLock,
   workerDeadlineMs,
@@ -134,11 +133,12 @@ function preToolUseId(envelope) {
  * drain. Cross-EVENT re-ship after recovery is still gated by the ledger, not
  * this per-process set.
  */
-async function ship(envelope, shipped, attempted) {
+async function ship(envelope, shipped, attempted, capturedUnder) {
   const tid = preToolUseId(envelope);
   if (tid && shipped.has(tid)) return; // already shipped by a prior drain
   if (tid) attempted.add(tid);
-  const status = await emitAuditEvent(envelope, process.env, logErr);
+  // A held envelope (captured under another credential, EMIT_HELD) is neither shipped nor dead.
+  const status = await emitAuditEvent(envelope, process.env, logErr, { capturedUnder });
   if (tid && status === EMIT_DELIVERED) {
     markPreShipped(tid);
     shipped.add(tid);
@@ -171,6 +171,9 @@ async function main() {
   }
 
   const envelopes = Array.isArray(payload.envelopes) ? payload.envelopes : [];
+  // The credential the in-band envelopes' record was captured under (set by the dispatcher;
+  // null = a record from before credential_id). Absent only in a payload from an older dispatcher.
+  const capturedUnder = typeof payload.capturedUnder === 'string' || payload.capturedUnder === null ? payload.capturedUnder : undefined;
   const shipped = loadShippedSet();
   // tool_use_ids whose `:pre` this process already emitted in-band (delivered
   // OR spilled) — the drain skips these so an outage-spilled pre is not spilled
@@ -185,7 +188,7 @@ async function main() {
   // re-ship the same pre this call just sent.
   await Promise.allSettled(
     envelopes.map((envelope) =>
-      ship(envelope, shipped, attempted).catch((err) => {
+      ship(envelope, shipped, attempted, capturedUnder).catch((err) => {
         // emitAuditEvent honors a never-throws contract (a spill-write failure
         // is logged inside it, not thrown); this is belt-and-suspenders so one
         // bad envelope never strands the rest (or the drain).
@@ -223,10 +226,12 @@ async function main() {
   //     lock skips its drain (the holder covers the shared backlog), so many
   //     concurrent workers never re-ship the same backlog at once.
   //   - CAPPED to the oldest N envelopes per drain (inside drainUnshippedPreEnvelopes).
-  //   - SKIPPED while signed out / logged out (cooCallsSuspended): no COO call
-  //     may be made, and the queued records keep until sign-in. If a refresh
-  //     inside this drain is
-  //     rejected, the marker appears mid-loop and the loop stops.
+  //   - SKIPPED while signed out, or logged out with no usable org hook
+  //     credential (cooCallsSuspended): no COO call may be made, and the queued
+  //     records keep until sign-in. The credential carries the drain only when
+  //     no one has signed in, and then ships only records captured under it
+  //     (preShipsUnder). If a refresh inside this drain is rejected, the marker
+  //     appears mid-loop and the loop stops.
   if (payload.drain && readBreaker(process.env).phase !== 'open' && !cooCallsSuspended(process.env)) {
     const lock = acquireDrainLock();
     if (lock) {
@@ -242,16 +247,17 @@ async function main() {
           logErr(`drain enumeration failed (${err?.message || err}).`);
           drained = [];
         }
-        for (const { toolUseId, envelope } of drained) {
+        for (const { toolUseId, envelope, capturedUnder: drainedUnder } of drained) {
           // This process already emitted this pre in-band (delivered or spilled);
           // don't emit it twice in one run. A still-unshipped pre stays eligible
           // for the NEXT event's drain via the ledger.
           if (attempted.has(toolUseId)) continue;
-          if (readSignedOut(process.env)) break; // signed out mid-drain — stop calling COO
+          if (cooCallsSuspended(process.env)) break; // signed out mid-drain with no org hook credential — stop calling COO
           try {
             // Mark shipped only on a confirmed 2xx — a spilled :pre (COO outage)
             // stays eligible for re-ship on the next drain after recovery.
-            const status = await emitAuditEvent(envelope, process.env, logErr);
+            // The credential may change mid-drain (a sign-in or logout in any session): checked at each send.
+            const status = await emitAuditEvent(envelope, process.env, logErr, { capturedUnder: drainedUnder });
             if (status === EMIT_DELIVERED) markPreShipped(toolUseId);
             else if (status === EMIT_REJECTED) markPreDead(toolUseId); // permanent — never re-send
           } catch (err) {

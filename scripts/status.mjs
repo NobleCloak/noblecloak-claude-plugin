@@ -40,6 +40,8 @@ import {
   readAuthFile,
   localAuditStatus,
   migrateLegacyState,
+  orgHookCredential,
+  signInPresent,
   readMigrationMarker,
   stateDir,
   probeCatalog,
@@ -51,6 +53,13 @@ function kb(bytes) {
   return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
 }
 
+/** Says the hooks run on the org hook credential (never its value). */
+function printOrgHookLine() {
+  console.log(
+    `  Hooks: running on the org hook credential (${isEnforceMode() ? 'org policy only' : 'audit-only'}), not on a person's sign-in.`
+  );
+}
+
 /** The local governance + audit section; printed on every exit path. */
 function printLocalAudit() {
   const st = localAuditStatus(process.env, { sessionId: process.env.CLAUDE_CODE_SESSION_ID || null });
@@ -59,6 +68,7 @@ function printLocalAudit() {
     const since = st.signedOut.since ? ` since ${st.signedOut.since}` : '';
     const reason = st.signedOut.reason ? ` — ${st.signedOut.reason}` : '';
     console.log(`  Sign-in: SIGNED OUT${since}${reason}`);
+    // The org hook credential never stands in for a rejected sign-in (ruled 2026-12-23).
     console.log('    The hooks make no COO calls (no policy checks, no audit delivery). Run /noblecloak-login.');
   } else {
     console.log(`  Sign-in: ${st.loggedIn ? 'signed in' : 'not logged in'}`);
@@ -173,6 +183,10 @@ if (!auth) {
     );
   }
   console.log('Run /noblecloak-login to connect your NobleCloak workspace.');
+  if (orgHookCredential() && !process.env.NOBLECLOAK_DEV_TOKEN && !signInPresent()) {
+    console.log('');
+    printOrgHookLine();
+  }
   printLocalAudit();
   process.exit(0);
 }
